@@ -2867,7 +2867,10 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 	settings.entrypoint = resolveConfiguredClaudeCloakEntrypoint(settings.entrypoint)
 
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != ""
+	attrModeNorm := strings.ToLower(strings.TrimSpace(attrMode))
+	hasExplicitAttrCloak := (attrModeNorm != "" && attrModeNorm != "auto") || attrStrict || len(attrWords) > 0 ||
+		len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != ""
+	cloakConfigured := hasExplicitCloakConfig(cloakCfg) || hasExplicitAttrCloak
 	trimmedMode := strings.ToLower(strings.TrimSpace(cloakMode))
 	uncloak := !fp.ProfileClaudeCodeCLI && (explicitMode == "never" || explicitMode == "uncloak")
 	explicitNever := trimmedMode == "never" && !uncloak
@@ -2896,6 +2899,20 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		// settings. Other API keys and delegated providers keep the caller shape.
 	}
 	return policy, settings
+}
+
+func hasExplicitCloakConfig(cloakCfg *config.CloakConfig) bool {
+	if cloakCfg == nil {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(cloakCfg.Mode))
+	if mode != "" && mode != "auto" {
+		return true
+	}
+	return cloakCfg.StrictMode || len(cloakCfg.SensitiveWords) > 0 || len(cloakCfg.SensitiveWordsReplace) > 0 ||
+		len(cloakCfg.SensitivePatternsReplace) > 0 || (cloakCfg.CacheUserID != nil && *cloakCfg.CacheUserID) ||
+		strings.TrimSpace(cloakCfg.Entrypoint) != "" || strings.TrimSpace(cloakCfg.SystemPromptPrefix) != "" ||
+		strings.TrimSpace(cloakCfg.SystemPromptPrefixFile) != ""
 }
 
 // applyCloaking applies the shared Messages/count_tokens wire policy. The
