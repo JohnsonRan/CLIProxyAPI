@@ -265,6 +265,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("gemini[%d].excluded-models: updated (%d -> %d entries)", i, oldExcluded.count, newExcluded.count))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("gemini[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if o.AllowVertexSignatures != n.AllowVertexSignatures {
+				changes = append(changes, fmt.Sprintf("gemini[%d].allow-vertex-signatures: %t -> %t", i, o.AllowVertexSignatures, n.AllowVertexSignatures))
+			}
 		}
 	}
 	if len(oldCfg.InteractionsKey) != len(newCfg.InteractionsKey) {
@@ -301,6 +304,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("interactions[%d].excluded-models: updated (%d -> %d entries)", i, oldExcluded.count, newExcluded.count))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("interactions[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if o.AllowVertexSignatures != n.AllowVertexSignatures {
+				changes = append(changes, fmt.Sprintf("interactions[%d].allow-vertex-signatures: %t -> %t", i, o.AllowVertexSignatures, n.AllowVertexSignatures))
+			}
 		}
 	}
 
@@ -595,10 +601,37 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("vertex[%d].headers: updated", i))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("vertex[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if !equalRequestScopedErrorRules(o.RequestScopedErrors, n.RequestScopedErrors) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].request-scoped-errors: updated (%d -> %d entries)", i, len(o.RequestScopedErrors), len(n.RequestScopedErrors)))
+			}
 		}
 	}
 
 	return changes
+}
+
+func equalRequestScopedErrorRules(a, b []config.RequestScopedErrorRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Status != b[i].Status || a[i].Action != b[i].Action || !equalStringSlices(a[i].Match, b[i].Match) || !equalStringSlices(a[i].MatchRegexr, b[i].MatchRegexr) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func trimStrings(in []string) []string {
