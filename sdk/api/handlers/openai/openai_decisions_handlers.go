@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,41 +18,48 @@ import (
 // A request carries a model, an input (text or user messages with text and
 // image parts) and typed questions; the answer lists one typed answer per
 // question plus usage. The body is forwarded unchanged to <base-url>/decisions
-// of a codex-api-key or openai-compatibility credential; other providers are
-// never selected. ChatGPT OAuth credentials are skipped: the Codex backend is
-// not known to serve this API. Decisions never stream.
+// of an eligible Copilot, codex-api-key, or openai-compatibility credential.
+// ChatGPT OAuth credentials are skipped. Decisions never stream.
 func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		writeDecisionsError(c, clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), fmt.Sprintf("Invalid request: %v", err), "")
 		return
 	}
-	if !ojson.ValidBytes(rawJSON) || !ojson.ParseBytes(rawJSON).IsObject() {
+	root := ojson.ParseBytes(rawJSON)
+	if !ojson.ValidBytes(rawJSON) || !root.IsObject() {
 		writeDecisionsError(c, http.StatusBadRequest, "Invalid request: body must be a JSON object", "")
 		return
 	}
 
-	modelName := strings.TrimSpace(ojson.GetBytes(rawJSON, "model").String())
-	if modelName == "" {
-		writeDecisionsError(c, http.StatusBadRequest, "Missing required parameter: 'model'.", "missing_required_parameter")
+	model := root.Get("model")
+	modelName := strings.TrimSpace(model.String())
+	if model.Type != ojson.String || modelName == "" {
+		writeDecisionsError(c, http.StatusBadRequest, "Missing or invalid required parameter: 'model' must be a non-empty string.", "missing_required_parameter")
 		return
 	}
-	if input := ojson.GetBytes(rawJSON, "input"); !input.Exists() || input.Type == ojson.Null {
-		writeDecisionsError(c, http.StatusBadRequest, "Missing required parameter: 'input'.", "missing_required_parameter")
+	if input := root.Get("input"); input.Type != ojson.String && !input.IsArray() && !input.IsObject() {
+		writeDecisionsError(c, http.StatusBadRequest, "Missing or invalid required parameter: 'input' must be text or structured input.", "missing_required_parameter")
 		return
 	}
-	if questions := ojson.GetBytes(rawJSON, "questions"); !questions.IsArray() || len(questions.Array()) == 0 {
+	questions := root.Get("questions").Array()
+	if len(questions) == 0 || !root.Get("questions").IsArray() {
 		writeDecisionsError(c, http.StatusBadRequest, "Missing or invalid required parameter: 'questions' must be a non-empty array.", "missing_required_parameter")
 		return
 	}
-	if ojson.GetBytes(rawJSON, "stream").Bool() {
+	for _, question := range questions {
+		if !question.IsObject() {
+			writeDecisionsError(c, http.StatusBadRequest, "Each question must be a JSON object.", "")
+			return
+		}
+	}
+	if stream := root.Get("stream"); stream.Exists() && stream.Type != ojson.False {
 		writeDecisionsError(c, http.StatusBadRequest, "Streaming is not supported for decisions.", "unsupported_parameter")
 		return
 	}
 
 	c.Header("Content-Type", "application/json")
-	parent := coreauth.WithExcludedAuthKind(context.Background(), coreauth.AuthKindOAuth)
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, parent)
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, handlers.OpenAIDecisionsEntryProtocol, modelName, rawJSON, "")
 	stopKeepAlive()
