@@ -503,7 +503,15 @@ func TestResponsesWebsocketDisconnectPayloadWaitsForFinishedDataWriter(t *testin
 // connection: the terminal payload has to follow the data frame, or the client
 // sees 1006 without the error.
 func TestResponsesWebsocketDisconnectPayloadFollowsInFlightDataWrite(t *testing.T) {
-	const terminalPayload = `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"exhausted"}}`
+	testResponsesWebsocketTerminalFramesFollowData(t, `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"exhausted"}}`, 0)
+}
+
+func TestResponsesWebsocketOverloadFramesFollowInFlightDataWrite(t *testing.T) {
+	testResponsesWebsocketTerminalFramesFollowData(t, `{"type":"error","status":502,"error":{"type":"server_is_overloaded","message":"busy"}}`, websocket.CloseTryAgainLater)
+}
+
+func testResponsesWebsocketTerminalFramesFollowData(t *testing.T, terminalPayload string, closeCode int) {
+	t.Helper()
 	clientGotCreated := make(chan struct{})
 	serverErrCh := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -529,7 +537,12 @@ func TestResponsesWebsocketDisconnectPayloadFollowsInFlightDataWrite(t *testing.
 
 		closeDone := make(chan bool, 1)
 		go func() {
-			wrote, _ := writer.closeWithPayload([]byte(terminalPayload))
+			var wrote bool
+			if closeCode > 0 {
+				wrote, _ = writer.closeWithPayloadAndCloseFrame([]byte(terminalPayload), closeCode, "busy")
+			} else {
+				wrote, _ = writer.closeWithPayload([]byte(terminalPayload))
+			}
 			closeDone <- wrote
 		}()
 		select {
@@ -568,6 +581,13 @@ func TestResponsesWebsocketDisconnectPayloadFollowsInFlightDataWrite(t *testing.
 	_, second, errRead := conn.ReadMessage()
 	if errRead != nil || string(second) != terminalPayload {
 		t.Fatalf("second frame = %s, err=%v; want terminal payload", second, errRead)
+	}
+	if closeCode > 0 {
+		_, _, errRead = conn.ReadMessage()
+		var closeErr *websocket.CloseError
+		if !errors.As(errRead, &closeErr) || closeErr.Code != closeCode || closeErr.Text != "busy" {
+			t.Fatalf("final frame = %v, want close code %d and reason busy", errRead, closeCode)
+		}
 	}
 	if errServer := <-serverErrCh; errServer != nil {
 		t.Fatalf("server error: %v", errServer)
