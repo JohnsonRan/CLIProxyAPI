@@ -52,7 +52,7 @@ func (h *BaseAPIHandler) KeyAllowsProvider(c *gin.Context, provider string) bool
 // providersForExecution, and narrows them to the ones the request's client API
 // key may use. Every execution path calls it, so all of them apply the same rule.
 func (h *BaseAPIHandler) scopedProvidersForExecution(ctx context.Context, modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions) ([]string, string, *interfaces.ErrorMessage) {
-	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
+	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
 	if errMsg != nil {
 		return providers, normalizedModel, errMsg
 	}
