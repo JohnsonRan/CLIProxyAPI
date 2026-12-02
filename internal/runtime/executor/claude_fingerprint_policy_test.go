@@ -1555,6 +1555,38 @@ func TestOfficialAPIKeyWithEmptyOrAutoCloakConfigDoesNotCloak(t *testing.T) {
 	}
 }
 
+func TestOfficialAPIKeyWithExplicitCloakProfileSettings(t *testing.T) {
+	t.Parallel()
+
+	const apiKey = "sk-ant-usr-test-key"
+	for _, tt := range []struct {
+		name  string
+		cloak *config.CloakConfig
+		attrs map[string]string
+		want  bool
+	}{
+		{name: "key entrypoint", cloak: &config.CloakConfig{Entrypoint: "sdk-cli"}, want: true},
+		{name: "key inline prefix", cloak: &config.CloakConfig{SystemPromptPrefix: "prefix"}, want: true},
+		{name: "key prefix file", cloak: &config.CloakConfig{SystemPromptPrefixFile: "prefix.txt"}, want: true},
+		{name: "attribute entrypoint", attrs: map[string]string{"cloak_entrypoint": "sdk-cli"}, want: true},
+		{name: "attribute inline prefix", attrs: map[string]string{"cloak_system_prompt_prefix": "prefix"}, want: true},
+		{name: "blank key settings", cloak: &config.CloakConfig{Mode: "auto", Entrypoint: " ", SystemPromptPrefix: " ", SystemPromptPrefixFile: " "}},
+		{name: "blank attribute settings", attrs: map[string]string{"cloak_mode": "auto", "cloak_entrypoint": " ", "cloak_system_prompt_prefix": " "}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: apiKey, Cloak: tt.cloak}}}
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": apiKey}}
+			for key, value := range tt.attrs {
+				auth.Attributes[key] = value
+			}
+			policy, _ := resolveClaudeWirePolicy(cfg, auth, apiKey, false)
+			if policy.Cloak != tt.want {
+				t.Fatalf("resolveClaudeWirePolicy() Cloak = %v, want %v", policy.Cloak, tt.want)
+			}
+		})
+	}
+}
+
 func TestOfficialAPIKeyWithSensitiveWordsReplaceCloaks(t *testing.T) {
 	t.Parallel()
 
