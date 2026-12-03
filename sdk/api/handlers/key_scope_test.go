@@ -19,6 +19,7 @@ import (
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -302,6 +303,46 @@ func TestKeyScopeAppliesToEveryExecutionPath(t *testing.T) {
 				t.Fatalf("shared model for a Claude key used %v, want only claude", called)
 			}
 		})
+	}
+}
+
+// Decisions resolve their providers by model capability, outside
+// providersForExecution, so the key scope has to narrow that path as well.
+func TestKeyScopeAppliesToDecisions(t *testing.T) {
+	const model = "key-scope-decisions-model"
+	var mu sync.Mutex
+	var calls []string
+	manager := coreauth.NewManager(nil, nil, nil)
+	modelRegistry := registry.GetGlobalRegistry()
+	for _, provider := range []string{"claude", "codex"} {
+		manager.RegisterExecutor(&keyScopeRecordingExecutor{provider: provider, mu: &mu, calls: &calls})
+		id := "key-scope-decisions-" + provider
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: provider, Status: coreauth.StatusActive}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		modelRegistry.RegisterClient(id, provider, []*registry.ModelInfo{{ID: model, SupportsDecisions: true}})
+		t.Cleanup(func() { modelRegistry.UnregisterClient(id) })
+	}
+	cfg := &sdkconfig.SDKConfig{}
+	cfg.Client.KeyScopes = &[]config.ClientKeyScope{
+		{KeyPrefix: "sk-claude-", Providers: []string{"claude"}},
+		{KeyPrefix: "sk-meta-", Providers: []string{"meta"}},
+	}
+	handler := NewBaseAPIHandlers(cfg, manager)
+	body := []byte(`{"model":"` + model + `","input":"hello","questions":[{"type":"predicate","name":"urgent"}]}`)
+	entry := sdktranslator.FormatOpenAIDecisions.String()
+
+	if _, _, errMsg := handler.ExecuteWithAuthManager(keyScopeExecutionContext("sk-meta-abc"), entry, model, body, ""); errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("Decisions for a key without a Decisions provider: %+v, want 400", errMsg)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("a refused Decisions request reached %v", calls)
+	}
+	if _, _, errMsg := handler.ExecuteWithAuthManager(keyScopeExecutionContext("sk-claude-abc"), entry, model, body, ""); errMsg != nil {
+		t.Fatalf("Decisions for a Claude key failed: %+v", errMsg)
+	}
+	if len(calls) != 1 || calls[0] != "claude" {
+		t.Fatalf("Decisions for a Claude key used %v, want only claude", calls)
 	}
 }
 

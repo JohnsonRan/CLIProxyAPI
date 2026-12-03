@@ -63,6 +63,17 @@ func (h *BaseAPIHandler) scopedProvidersForExecution(ctx context.Context, modelN
 	return providers, normalizedModel, nil
 }
 
+// scopedDecisionsProviders resolves the providers that serve Decisions for a
+// model, like decisionsModelProviders, and narrows them to the ones the
+// request's client API key may use.
+func (h *BaseAPIHandler) scopedDecisionsProviders(ctx context.Context, modelName, originalRequestedModel, forcedProvider string) ([]string, *interfaces.ErrorMessage) {
+	providers, errMsg := h.decisionsModelProviders(modelName, forcedProvider)
+	if errMsg != nil {
+		return nil, errMsg
+	}
+	return h.scopeProviders(ctx, originalRequestedModel, providers)
+}
+
 // scopePluginExecutor applies the request's key scope to a request that a
 // model router hands to an executor plugin. The plugin picks its own
 // credentials, so a scoped key may use it only when the scope names the plugin
