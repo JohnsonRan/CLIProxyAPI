@@ -206,6 +206,23 @@ func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeMo
 	return route
 }
 
+func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
+	reg := registry.GetGlobalRegistry()
+	if isCopilotAuth(a) {
+		route := publishedModelRouteForAuth(reg, a, model)
+		return a.ActiveCopilotCatalog(time.Now()).AllowsModelProtocol(route, decisions)
+	}
+	return !decisions || a.passesThroughDecisions() || publishedModelRouteForAuth(reg, a, model).SupportsDecisions
+}
+
+// passesThroughDecisions reports a codex-api-key credential, whose executor
+// forwards /v1/decisions unchanged to <base-url>/decisions. Decisions share
+// model names with chat, so it serves Decisions for every model it serves.
+// ChatGPT OAuth and other non-API-key credentials do not.
+func (a *Auth) passesThroughDecisions() bool {
+	return a != nil && a.AuthKind() == AuthKindAPIKey && strings.EqualFold(strings.TrimSpace(a.Provider), "codex")
+}
+
 func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) string {
 	// Older Copilot registrations stored the source in the metadata field.
 	if sourceID == "" && legacyCopilot {

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -17,6 +16,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 type decisionsCaptureExecutor struct {
@@ -32,7 +32,7 @@ func (e *decisionsCaptureExecutor) Identifier() string {
 	if e.provider != "" {
 		return e.provider
 	}
-	return "openai-compatible-decisions"
+	return "codex"
 }
 
 func (e *decisionsCaptureExecutor) Execute(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
@@ -40,7 +40,7 @@ func (e *decisionsCaptureExecutor) Execute(_ context.Context, auth *coreauth.Aut
 	defer e.mu.Unlock()
 	e.authIDs = append(e.authIDs, auth.ID)
 	e.source = opts.SourceFormat.String()
-	if e.decisionsErr != nil && e.source == handlers.OpenAIDecisionsEntryProtocol {
+	if e.decisionsErr != nil && e.source == translator.FormatOpenAIDecisions.String() {
 		return coreexecutor.Response{}, e.decisionsErr
 	}
 	return coreexecutor.Response{Payload: []byte(`{"object":"decision","answers":[]}`)}, nil
@@ -122,8 +122,8 @@ func TestDecisionsWithOnlyOAuthCredentialsDoesNotExecute(t *testing.T) {
 	router := newDecisionsRouter(t, executor, oauth)
 
 	resp := postDecisions(router, validDecisionsBody)
-	if resp.Code != http.StatusBadRequest || ojson.Get(resp.Body.String(), "error.code").String() != "model_not_supported" {
-		t.Fatalf("status = %d body = %s, want 400 model_not_supported", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusNotFound {
+		t.Fatalf("status = %d body = %s, want 404", resp.Code, resp.Body.String())
 	}
 	if len(executor.authIDs) != 0 {
 		t.Fatalf("executor called with %v", executor.authIDs)
@@ -154,18 +154,24 @@ func TestDecisionsValidatesRequest(t *testing.T) {
 	}
 }
 
+// Only codex-api-key credentials pass Decisions through; OpenAI-compatible
+// providers keep upstream's rejection.
 func TestDecisionsNeverSelectsOtherProviders(t *testing.T) {
-	executor := &decisionsCaptureExecutor{provider: "claude"}
-	apiKey := &coreauth.Auth{ID: "decisions-claude-key", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-		Attributes: map[string]string{coreauth.AttributeAPIKey: "sk-ant-test"}}
-	router := newDecisionsRouter(t, executor, apiKey)
+	for _, provider := range []string{"claude", "openai-compatible-decisions"} {
+		t.Run(provider, func(t *testing.T) {
+			executor := &decisionsCaptureExecutor{provider: provider}
+			apiKey := &coreauth.Auth{ID: "decisions-" + provider + "-key", Provider: executor.Identifier(), Status: coreauth.StatusActive,
+				Attributes: map[string]string{coreauth.AttributeAPIKey: "sk-test"}}
+			router := newDecisionsRouter(t, executor, apiKey)
 
-	resp := postDecisions(router, validDecisionsBody)
-	if resp.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d body = %s, want 400", resp.Code, resp.Body.String())
-	}
-	if len(executor.authIDs) != 0 {
-		t.Fatalf("a non-Decisions provider was executed: %v", executor.authIDs)
+			resp := postDecisions(router, validDecisionsBody)
+			if resp.Code != http.StatusNotFound {
+				t.Fatalf("status = %d body = %s, want 404", resp.Code, resp.Body.String())
+			}
+			if len(executor.authIDs) != 0 {
+				t.Fatalf("a non-Decisions provider was executed: %v", executor.authIDs)
+			}
+		})
 	}
 }
 

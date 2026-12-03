@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -107,24 +106,13 @@ func isBuiltInSelector(selector Selector) bool {
 }
 
 type requiredAuthKindContextKey struct{}
-type excludedAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 
 type authSelectionEligibility struct {
 	decisions        bool
 	requiredKind     string
-	excludedKind     string
 	credentialPolicy string
 	disallowFreeAuth bool
-}
-
-// WithExcludedAuthKind returns a context whose executions skip credentials of
-// kind (AuthKindAPIKey or AuthKindOAuth). Credentials of unknown kind stay eligible.
-func WithExcludedAuthKind(ctx context.Context, kind string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, excludedAuthKindContextKey{}, normalizeAuthKind(kind))
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -147,7 +135,6 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	eligibility := authSelectionEligibility{decisions: opts.SourceFormat == translator.FormatOpenAIDecisions, disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
-		eligibility.excludedKind, _ = ctx.Value(excludedAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
 	return eligibility
@@ -160,35 +147,41 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
 	}
-	if e.excludedKind != "" && auth.AuthKind() == e.excludedKind {
-		return false
-	}
 	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
 		return false
 	}
-	if !isCopilotAuth(auth) {
-		if !e.decisions {
-			return true
-		}
-		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-		return auth.AuthKind() != AuthKindOAuth && (provider == "codex" || provider == "openai-compatibility" || strings.HasPrefix(provider, "openai-compatible-"))
-	}
-	route := publishedModelRouteForAuth(registry.GetGlobalRegistry(), auth, model)
-	native := strings.TrimPrefix(route.SourceModelID, copilot.ModelPrefix)
-	catalog := auth.ActiveCopilotCatalog(time.Now())
-	advertised := catalog.AdvertisesDecisions(native)
-	if e.decisions {
-		return advertised && registry.LookupStaticModelInfoByChannel(native, copilot.Provider) != nil
-	}
-	return !advertised && !copilot.IsDecisionsModel(native)
+	return auth.allowsModelProtocol(model, e.decisions)
 }
 
-func (e authSelectionEligibility) noCandidateError(tried map[string]struct{}, providers ...string) error {
-	if e.decisions && len(tried) == 0 && len(providers) == 1 && strings.EqualFold(strings.TrimSpace(providers[0]), copilot.Provider) {
-		return &Error{Code: "model_not_found", Message: "no eligible Copilot account supports /v1/decisions for the requested model", HTTPStatus: http.StatusNotFound}
+// DecisionsProvidersForModel resolves the public name against each credential's own routes.
+func (m *Manager) DecisionsProvidersForModel(model string) []string {
+	if m == nil || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	reg := registry.GetGlobalRegistry()
+	eligibility := authSelectionEligibilityForRequest(nil, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIDecisions})
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var providers []string
+	for _, auth := range m.auths {
+		if isAuthDisabled(auth) || !eligibility.allows(auth, model) {
+			continue
+		}
+		provider := executorKeyFromAuth(auth)
+		if _, ok := m.executorLocked(provider); ok && m.authSupportsRouteModel(reg, auth, model) && !slices.Contains(providers, provider) {
+			providers = append(providers, provider)
+		}
+	}
+	slices.Sort(providers)
+	return providers
+}
+
+func (e authSelectionEligibility) noCandidateError(tried map[string]struct{}) error {
+	if e.decisions && len(tried) == 0 {
+		return &Error{Code: "model_not_found", Message: "no account supports /v1/decisions for the requested model", HTTPStatus: http.StatusNotFound}
 	}
 	return &Error{Code: "auth_not_found", Message: "no auth available"}
 }
@@ -2649,7 +2642,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (pluginScheduler == nil || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
-		return nil, nil, eligibility.noCandidateError(tried, provider)
+		return nil, nil, eligibility.noCandidateError(tried)
 	}
 	now := time.Now()
 	var (
@@ -3165,7 +3158,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (pluginScheduler == nil || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
-		return nil, nil, "", eligibility.noCandidateError(tried, providers...)
+		return nil, nil, "", eligibility.noCandidateError(tried)
 	}
 	now := time.Now()
 	var (

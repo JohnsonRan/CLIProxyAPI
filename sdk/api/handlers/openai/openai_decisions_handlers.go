@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // Decisions handles POST /v1/decisions (OpenAI Decisions API).
@@ -18,8 +17,9 @@ import (
 // A request carries a model, an input (text or user messages with text and
 // image parts) and typed questions; the answer lists one typed answer per
 // question plus usage. The body is forwarded unchanged to <base-url>/decisions
-// of an eligible Copilot, codex-api-key, or openai-compatibility credential.
-// ChatGPT OAuth credentials are skipped. Decisions never stream.
+// of a codex-api-key credential; credentials whose model route declares
+// Decisions support (Copilot) serve it natively. ChatGPT OAuth credentials
+// are skipped. Decisions never stream.
 func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
@@ -61,14 +61,9 @@ func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 	c.Header("Content-Type", "application/json")
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
-	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, handlers.OpenAIDecisionsEntryProtocol, modelName, rawJSON, "")
+	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, translator.FormatOpenAIDecisions.String(), modelName, rawJSON, "")
 	stopKeepAlive()
 	if errMsg != nil {
-		if decisionsHasNoEligibleCredential(errMsg.Error) {
-			writeDecisionsError(c, http.StatusBadRequest, fmt.Sprintf("No credential can serve the Decisions API for model '%s'. It needs a codex-api-key or an openai-compatibility API key credential for that model; ChatGPT OAuth credentials are not used.", modelName), "model_not_supported")
-			cliCancel(errMsg.Error)
-			return
-		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(errMsg.Error)
 		return
@@ -76,16 +71,6 @@ func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(resp)
 	cliCancel()
-}
-
-// decisionsHasNoEligibleCredential reports a selection that found no API-key
-// credential of a Decisions-capable provider for the model.
-func decisionsHasNoEligibleCredential(err error) bool {
-	var authErr *coreauth.Error
-	if !errors.As(err, &authErr) || authErr == nil {
-		return false
-	}
-	return authErr.Code == "auth_not_found" || authErr.Code == "provider_not_found"
 }
 
 func writeDecisionsError(c *gin.Context, status int, message, code string) {

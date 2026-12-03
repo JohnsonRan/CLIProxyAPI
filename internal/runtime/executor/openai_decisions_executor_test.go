@@ -74,13 +74,13 @@ func newDecisionsTestRequest() (cliproxyexecutor.Request, cliproxyexecutor.Optio
 	return req, opts
 }
 
-func TestOpenAICompatExecutorDecisionsPassthrough(t *testing.T) {
+func TestCodexExecutorDecisionsPassthrough(t *testing.T) {
 	upstream := newDecisionsUpstream(t, http.StatusOK, decisionsTestResponse)
-	exec := NewOpenAICompatExecutor("openai", &config.Config{})
+	exec := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
-		ID:         "auth-decisions-compat",
-		Provider:   "openai",
-		Attributes: map[string]string{"base_url": upstream.server.URL + "/v1/", "api_key": "sk-compat"},
+		ID:         "auth-decisions-codex",
+		Provider:   "codex",
+		Attributes: map[string]string{"base_url": upstream.server.URL + "/v1/", "api_key": "sk-codex"},
 	}
 	req, opts := newDecisionsTestRequest()
 
@@ -91,7 +91,7 @@ func TestOpenAICompatExecutorDecisionsPassthrough(t *testing.T) {
 	if upstream.path != "/v1/decisions" {
 		t.Fatalf("upstream path = %q, want /v1/decisions", upstream.path)
 	}
-	if upstream.auth != "Bearer sk-compat" {
+	if upstream.auth != "Bearer sk-codex" {
 		t.Fatalf("Authorization = %q", upstream.auth)
 	}
 	if model := ojson.Get(upstream.body, "model").String(); model != "gpt-6-luna" {
@@ -105,7 +105,7 @@ func TestOpenAICompatExecutorDecisionsPassthrough(t *testing.T) {
 	}
 }
 
-func TestOpenAICompatExecutorDecisionsAppliesPayloadRulesLast(t *testing.T) {
+func TestCodexExecutorDecisionsAppliesPayloadRulesLast(t *testing.T) {
 	upstream := newDecisionsUpstream(t, http.StatusOK, decisionsTestResponse)
 	cfg := &config.Config{}
 	cfg.Payload.Override = []config.PayloadRule{{
@@ -116,11 +116,11 @@ func TestOpenAICompatExecutorDecisionsAppliesPayloadRulesLast(t *testing.T) {
 		Models: []config.PayloadModelRule{{Name: "gpt-6-*", Protocol: "openai-decisions"}},
 		Params: []string{"safety_identifier"},
 	}}
-	exec := NewOpenAICompatExecutor("openai", cfg)
+	exec := NewCodexExecutor(cfg)
 	auth := &cliproxyauth.Auth{
 		ID:         "auth-decisions-rules",
-		Provider:   "openai",
-		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-compat"},
+		Provider:   "codex",
+		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-codex"},
 	}
 	req, opts := newDecisionsTestRequest()
 	req.Payload = []byte(`{"model":"luna","safety_identifier":"user-1","input":"x","questions":[{"type":"predicate","instructions":"i"}]}`)
@@ -136,14 +136,14 @@ func TestOpenAICompatExecutorDecisionsAppliesPayloadRulesLast(t *testing.T) {
 	}
 }
 
-func TestOpenAICompatExecutorDecisionsPreservesUpstreamError(t *testing.T) {
+func TestCodexExecutorDecisionsPreservesUpstreamError(t *testing.T) {
 	const errBody = `{"error":{"message":"Decision API is not enabled for this user.","type":"invalid_request_error","param":null,"code":null}}`
 	upstream := newDecisionsUpstream(t, http.StatusForbidden, errBody)
-	exec := NewOpenAICompatExecutor("openai", &config.Config{})
+	exec := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
 		ID:         "auth-decisions-error",
-		Provider:   "openai",
-		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-compat"},
+		Provider:   "codex",
+		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-codex"},
 	}
 	req, opts := newDecisionsTestRequest()
 
@@ -157,7 +157,7 @@ func TestOpenAICompatExecutorDecisionsPreservesUpstreamError(t *testing.T) {
 	}
 }
 
-func TestOpenAICompatExecutorDecisionsPublishesUsage(t *testing.T) {
+func TestCodexExecutorDecisionsPublishesUsage(t *testing.T) {
 	const authID = "auth-decisions-usage"
 	capture := &decisionsUsageCapture{authID: authID, records: make(chan usage.Record, 1)}
 	usage.RegisterNamedPlugin(t.Name(), capture)
@@ -166,11 +166,11 @@ func TestOpenAICompatExecutorDecisionsPublishesUsage(t *testing.T) {
 	})
 
 	upstream := newDecisionsUpstream(t, http.StatusOK, decisionsTestResponse)
-	exec := NewOpenAICompatExecutor("openai", &config.Config{})
+	exec := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
 		ID:         authID,
-		Provider:   "openai",
-		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-compat"},
+		Provider:   "codex",
+		Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk-codex"},
 	}
 	req, opts := newDecisionsTestRequest()
 	if _, err := exec.Execute(context.Background(), auth, req, opts); err != nil {
@@ -262,8 +262,7 @@ func TestOpenAIDecisionsErrorScope(t *testing.T) {
 	for _, tc := range cases {
 		upstream := newDecisionsUpstream(t, tc.status, `{"error":{"message":"x"}}`)
 		for name, exec := range map[string]cliproxyauth.ProviderExecutor{
-			"openai-compat": NewOpenAICompatExecutor("openai", &config.Config{}),
-			"codex":         NewCodexExecutor(&config.Config{}),
+			"codex": NewCodexExecutor(&config.Config{}),
 		} {
 			auth := &cliproxyauth.Auth{ID: "auth-decisions-scope", Provider: "x",
 				Attributes: map[string]string{"base_url": upstream.server.URL, "api_key": "sk"}}
