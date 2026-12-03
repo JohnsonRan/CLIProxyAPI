@@ -20,6 +20,36 @@ func isQuotaExhaustedEvidence(err error) bool {
 	return ok && quotaErr.IsQuotaExhausted()
 }
 
+func TestClaudeUnifiedRejectionPreservesQuotaEvidenceAndRateLimitHeaders(t *testing.T) {
+	headers := http.Header{
+		"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
+		"Retry-After":                           {"7200"},
+	}
+	body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}`)
+	for _, tt := range []struct {
+		name              string
+		modelLevelCooling bool
+	}{
+		{name: "credential cooling"},
+		{name: "model cooling", modelLevelCooling: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := classifyClaudeUpstreamErrorWithCooling(http.StatusTooManyRequests, headers, body, tt.modelLevelCooling)
+			if !isQuotaExhaustedEvidence(err) {
+				t.Fatal("unified rejection did not carry quota exhaustion evidence")
+			}
+			rateLimit, ok := errors.AsType[*claudeRateLimitError](err)
+			if !ok || rateLimit.IsCredentialScoped() == tt.modelLevelCooling {
+				t.Fatalf("unexpected rate-limit error scope: %#v", err)
+			}
+			gotHeaders := rateLimit.Headers()
+			if len(gotHeaders) != 1 || gotHeaders.Get("Anthropic-Ratelimit-Unified-5h-Status") != "rejected" {
+				t.Fatalf("Headers() = %v, want only the Anthropic rate-limit header", gotHeaders)
+			}
+		})
+	}
+}
+
 func TestStatusErrorsReportOnlyStructuredQuotaExhaustion(t *testing.T) {
 	tests := []struct {
 		name string
