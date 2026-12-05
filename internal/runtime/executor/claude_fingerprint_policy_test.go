@@ -1570,6 +1570,8 @@ func TestOfficialAPIKeyWithExplicitCloakProfileSettings(t *testing.T) {
 		{name: "key prefix file", cloak: &config.CloakConfig{SystemPromptPrefixFile: "prefix.txt"}, want: true},
 		{name: "attribute entrypoint", attrs: map[string]string{"cloak_entrypoint": "sdk-cli"}, want: true},
 		{name: "attribute inline prefix", attrs: map[string]string{"cloak_system_prompt_prefix": "prefix"}, want: true},
+		{name: "key cache TTL", cloak: &config.CloakConfig{CacheTTL: "5m"}, want: true},
+		{name: "attribute cache TTL", attrs: map[string]string{"cloak_cache_ttl": "5m"}, want: true},
 		{name: "blank key settings", cloak: &config.CloakConfig{Mode: "auto", Entrypoint: " ", SystemPromptPrefix: " ", SystemPromptPrefixFile: " "}},
 		{name: "blank attribute settings", attrs: map[string]string{"cloak_mode": "auto", "cloak_entrypoint": " ", "cloak_system_prompt_prefix": " "}},
 	} {
