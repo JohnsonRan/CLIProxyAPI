@@ -593,15 +593,16 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 	if status == http.StatusTooManyRequests && msg != nil && msg.Error != nil {
 		var cooldown interface{ IsModelCooldown() bool }
 		if errors.As(msg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
-			if retryAfter == "" {
-				retryAfter = usageLimitResetSeconds(msg.Error)
+			delaySeconds, delayLabel := retryAfter, "retry after"
+			if delaySeconds == "" {
+				delaySeconds, delayLabel = usageLimitResetSeconds(msg.Error), "reset after"
 			}
-			if seconds, errParse := strconv.ParseInt(retryAfter, 10, 64); errParse == nil && seconds > 0 {
-				delay := retryAfter + "s"
+			if seconds, errParse := strconv.ParseInt(delaySeconds, 10, 64); errParse == nil && seconds > 0 {
+				delay := delaySeconds + "s"
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (reset after " + delay + ")"
+				message += " (" + delayLabel + " " + delay + ")"
 			}
 		}
 	}
