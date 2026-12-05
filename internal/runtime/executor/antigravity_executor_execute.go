@@ -423,6 +423,11 @@ unaryLegLoop:
 				err = errDo
 				return resp, err
 			}
+			if err = helps.DecodeHTTPResponseBody(httpResp); err != nil {
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				helps.RecordAPIResponseError(ctx, e.cfg, err)
+				return resp, err
+			}
 
 			var (
 				errRead       error
@@ -1147,6 +1152,11 @@ claudeLegLoop:
 					return resp, errDo
 				}
 				err = errDo
+				return resp, err
+			}
+			if err = helps.DecodeHTTPResponseBody(httpResp); err != nil {
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				helps.RecordAPIResponseError(ctx, e.cfg, err)
 				return resp, err
 			}
 			if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {

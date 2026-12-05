@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/andybalholm/brotli"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -3278,7 +3279,14 @@ func TestAntigravityUnaryExecuteContinuation(t *testing.T) {
 			leg2ReqID = ojson.GetBytesNoCopy(body, "requestId").String()
 			leg2ContToken = ojson.GetBytesNoCopy(body, "request.continuationToken").String()
 			leg2HasContents = ojson.GetBytesNoCopy(body, "request.contents").Exists()
-			_, _ = io.WriteString(w, `{"response":{"responseId":"resp-unary-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"world!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"totalTokenCount":16}}}`)
+			w.Header().Set("Content-Encoding", "br")
+			compressed := brotli.NewWriter(w)
+			if _, errWrite := io.WriteString(compressed, `{"response":{"responseId":"resp-unary-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"world!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"totalTokenCount":16}}}`); errWrite != nil {
+				t.Errorf("write compressed continuation: %v", errWrite)
+			}
+			if errClose := compressed.Close(); errClose != nil {
+				t.Errorf("close compressed continuation: %v", errClose)
+			}
 		}))
 		defer srv.Close()
 
