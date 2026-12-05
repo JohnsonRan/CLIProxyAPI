@@ -54,6 +54,14 @@ var responsesWebsocketCompressionEnabled atomic.Bool
 // after terminal close ownership is claimed and before writing terminal frames.
 var responsesWebsocketBeforeTerminalWriteHook atomic.Pointer[func()]
 
+// responsesWebsocketBeforeReplayCloseHook and
+// responsesWebsocketAfterDisconnectSubscriberHook are test-only hooks for
+// deterministically exercising disconnect-vs-replay close ordering.
+var (
+	responsesWebsocketBeforeReplayCloseHook         atomic.Pointer[func()]
+	responsesWebsocketAfterDisconnectSubscriberHook atomic.Pointer[func()]
+)
+
 func init() {
 	responsesWebsocketCompressionEnabled.Store(true)
 }
@@ -125,6 +133,34 @@ func websocketClosePayloadForUpstreamError(err error) (bool, []byte) {
 	}
 	reason = truncateWebsocketCloseReason(reason, wsCloseReasonMaxBytes)
 	return true, websocket.FormatCloseMessage(code, reason)
+}
+
+type responsesWebsocketActiveTurnDisconnectState struct {
+	ctx                                  context.Context
+	modelName                            string
+	requestJSON                          []byte
+	headers                              http.Header
+	poolTarget                           atomic.Pointer[handlers.ExecutionPoolTarget]
+	nativeWebsocketPassthrough           bool
+	requestRequiresCurrentUpstreamSocket bool
+	lastAttemptedAuthID                  atomic.Pointer[string]
+	pinnedAuthAttempted                  atomic.Bool
+}
+
+func (s *responsesWebsocketActiveTurnDisconnectState) hasAlternativeTarget(h *OpenAIResponsesAPIHandler, failedAuthID string) bool {
+	if s == nil || h == nil || h.AuthManager == nil {
+		return false
+	}
+	if target := s.poolTarget.Load(); target != nil {
+		return h.AuthManager.HasAlternativeTargetForModel(
+			target.Ctx,
+			target.Providers,
+			target.Model,
+			target.Options,
+			failedAuthID,
+		)
+	}
+	return h.responsesWebsocketHasAlternativeReplayTarget(s.ctx, s.modelName, s.requestJSON, failedAuthID)
 }
 
 // Kinds of conn write a writeMu holder may be inside.
@@ -660,9 +696,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	localInterrupt := newResponsesLocalInterrupt()
 	// Advanced on every upstream loss: input read under an older epoch predates the loss.
 	var inputEpoch atomic.Uint64
+	var clientDisconnected atomic.Bool
 	input, inputDone := readResponsesWebsocketInput(socketCtx, cancelSocket, conn, func(payload []byte) error {
 		return h.forwardResponsesWebsocketInterrupt(socketCtx, passthroughSessionID, payload)
-	}, localInterrupt, writer, wsTimelineLog, &inputEpoch)
+	}, localInterrupt, writer, wsTimelineLog, &inputEpoch, &clientDisconnected)
 	var duplexInput <-chan cliproxyexecutor.WebsocketInput
 	if codexResponseSteering {
 		duplexInput = input
@@ -676,6 +713,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	var disconnectWg sync.WaitGroup
 	var recordedDisconnectErr atomic.Pointer[interfaces.ErrorMessage]
 	var codexDuplexStream atomic.Bool
+	var replayClosing atomic.Bool
+	var activeTurnDisconnect atomic.Pointer[responsesWebsocketActiveTurnDisconnectState]
 
 	if h != nil && h.AuthManager != nil {
 		type upstreamDisconnectSubscriber interface {
@@ -696,11 +735,61 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						case <-wsDone:
 							return
 						case disconnectErr := <-disconnectCh:
+							defer func() {
+								if hook := responsesWebsocketAfterDisconnectSubscriberHook.Load(); hook != nil && *hook != nil {
+									(*hook)()
+								}
+							}()
 							if provider == "codex" && codexDuplexStream.Load() {
 								// Only the selected credential's duplex stream owns closure:
 								// drain its acknowledgements and pending events in order.
 								// OAuth-only steering still leaves API keys in normal mode.
 								return
+							}
+							if replayClosing.Load() {
+								// Pinned continuation failover has already committed to closing
+								// this socket with 1012; never preempt it with a 502/1013 close.
+								return
+							}
+							if state := activeTurnDisconnect.Load(); state != nil && disconnectErr != nil {
+								failedAuthID := ""
+								if p := state.lastAttemptedAuthID.Load(); p != nil {
+									failedAuthID = *p
+								}
+								errMsg := handlers.ExecutionErrorMessage(disconnectErr)
+								if state.nativeWebsocketPassthrough &&
+									state.requestRequiresCurrentUpstreamSocket &&
+									state.pinnedAuthAttempted.Load() &&
+									!coreauth.IsContinuityTerminatedError(errMsg.Error) &&
+									!cliproxyexecutor.IsUpstreamWebsocketTurnError(errMsg.Error) &&
+									(shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) ||
+										isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
+										isResponsesWebsocketOverloadError(errMsg)) &&
+									state.hasAlternativeTarget(h, failedAuthID) {
+									// Defer socket closure to forwardResponsesWebsocket so pinned
+									// continuation failover sends a 1012 replay close frame instead
+									// of hijacking the socket with a 502 + Retry-After + 1013 close.
+									return
+								}
+								if target := state.poolTarget.Load(); target != nil {
+									disconnectErr = h.AuthManager.AnnotateMidStreamOverloadRetryAfter(
+										target.Ctx,
+										target.Providers,
+										target.Model,
+										target.Options,
+										failedAuthID,
+										disconnectErr,
+									)
+								} else {
+									disconnectErr = h.AuthManager.AnnotateMidStreamOverloadRetryAfter(
+										state.ctx,
+										[]string{provider},
+										state.modelName,
+										cliproxyexecutor.Options{Headers: state.headers},
+										failedAuthID,
+										disconnectErr,
+									)
+								}
 							}
 							if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil {
 								recordedDisconnectErr.CompareAndSwap(nil, handlers.ExecutionErrorMessage(disconnectErr))
@@ -1163,8 +1252,19 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			codexDuplexStream.Store(false)
 			pinnedAuthAttempted = false
 			turnStartEpoch := inputEpoch.Load()
-			var cliCancel handlers.APIHandlerCancelFunc
-			cliCtx, cliCancel = h.GetContextWithCancel(h, c, turnExecutionParent)
+			deliveryCtx, finishDelivery := usage.WithStreamDelivery(turnExecutionParent)
+			var cancelExecution handlers.APIHandlerCancelFunc
+			cliCtx, cancelExecution = h.GetContextWithCancel(h, c, deliveryCtx)
+			cliCancel := func(params ...interface{}) {
+				var deliveryErr error
+				if len(params) > 0 {
+					if errParam, ok := params[0].(error); ok {
+						deliveryErr = errParam
+					}
+				}
+				finishDelivery(deliveryErr)
+				cancelExecution(params...)
+			}
 			cliCtx = cliproxyexecutor.WithDownstreamWebsocket(cliCtx)
 			if !nativeWebsocketPassthrough && !ojson.GetBytesNoCopy(payload, "instructions").Exists() {
 				if inherited := ojson.GetBytesNoCopy(requestJSON, "instructions"); inherited.Exists() {
@@ -1198,6 +1298,27 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				cliCtx = cliproxyexecutor.WithRequiredUpstreamWebsocket(cliCtx)
 			}
 			cliCtx = handlers.WithExecutionSessionID(cliCtx, passthroughSessionID)
+			disconnectCtx := context.WithoutCancel(cliCtx)
+			turnDisconnectState := &responsesWebsocketActiveTurnDisconnectState{
+				ctx:                                  disconnectCtx,
+				modelName:                            modelName,
+				requestJSON:                          requestJSON,
+				headers:                              c.Request.Header.Clone(),
+				nativeWebsocketPassthrough:           nativeWebsocketPassthrough,
+				requestRequiresCurrentUpstreamSocket: requestRequiresCurrentUpstreamWebsocket,
+			}
+			if initialTarget, ok := h.ResolveExecutionPoolTarget(disconnectCtx, h.HandlerType(), modelName, requestJSON); ok {
+				captured := initialTarget
+				turnDisconnectState.poolTarget.Store(&captured)
+			}
+			cliCtx = handlers.WithExecutionPoolTargetCallback(cliCtx, func(target handlers.ExecutionPoolTarget) {
+				captured := target
+				turnDisconnectState.poolTarget.Store(&captured)
+			})
+			if pinnedAuthID != "" {
+				initialAuthID := pinnedAuthID
+				turnDisconnectState.lastAttemptedAuthID.Store(&initialAuthID)
+			}
 			cliCtx = handlers.WithSelectedAuthIDCallback(cliCtx, func(authID string) {
 				preserveNativeOutput.Store(false)
 				codexDuplexStream.Store(false)
@@ -1207,8 +1328,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return
 				}
 				lastAttemptedAuthID = authID
+				selectedID := authID
+				turnDisconnectState.lastAttemptedAuthID.Store(&selectedID)
 				selectedAuthObserved = true
-				pinnedAuthAttempted = pinnedAuthAttempted || (pinnedAuthID != "" && authID == pinnedAuthID)
+				if pinnedAuthID != "" && authID == pinnedAuthID {
+					pinnedAuthAttempted = true
+					turnDisconnectState.pinnedAuthAttempted.Store(true)
+				}
 				selectedAuth, ok := sessionAuthByID(authID)
 				if !ok || selectedAuth == nil {
 					return
@@ -1223,6 +1349,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			if len(excludedAuthIDs) > 0 {
 				cliCtx = handlers.WithExcludedAuthIDs(cliCtx, excludedAuthIDs)
 			}
+			activeTurnDisconnect.Store(turnDisconnectState)
 			var dataChan <-chan []byte
 			var errChan <-chan *interfaces.ErrorMessage
 			if h != nil && h.HasSchedulerContinuity() {
@@ -1287,7 +1414,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 							return false
 						}
 					}
-					if !h.responsesWebsocketHasAlternativeReplayTarget(cliCtx, modelName, requestJSON, lastAttemptedAuthID) {
+					if !turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
 						return false
 					}
 					failoverInPlace = true
@@ -1296,9 +1423,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if (responsesWebsocketErrorStatus(errMsg) == http.StatusTooManyRequests ||
 					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
 					isOverload) &&
-					!h.responsesWebsocketHasAlternativeReplayTarget(cliCtx, modelName, requestJSON, lastAttemptedAuthID) {
+					!turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
 					return false
 				}
+				replayClosing.Store(true)
 				replayedPinnedAuthFailure = true
 				return true
 			}
@@ -1324,13 +1452,22 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					websocketOwned: func() bool {
 						return attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)
 					},
+					canComplete: func() bool {
+						return usage.StreamDeliverySupported(cliCtx)
+					},
+					clientDisconnected: clientDisconnected.Load,
 				},
 			)
+			if !replayedPinnedAuthFailure {
+				activeTurnDisconnect.Store(nil)
+			}
 			cliCancel(nil)
 			if errForward != nil {
 				wsTerminateErr = errForward
 				switch {
 				case errors.Is(errForward, websocket.ErrCloseSent):
+				case websocket.IsCloseError(errForward, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived):
+					log.Infof("responses websocket: client disconnected during forward id=%s error=%v", passthroughSessionID, errForward)
 				case isWebsocketConnectionClosedError(errForward):
 					// The client hung up while a downstream write was in flight. This is a
 					// normal shutdown race, not a proxy failure.
@@ -1379,6 +1516,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if replayedPinnedAuthFailure {
 					replayErr := responsesWebsocketHTTPReplayRequiredError()
 					wsTerminateErr = replayErr
+					if hook := responsesWebsocketBeforeReplayCloseHook.Load(); hook != nil && *hook != nil {
+						(*hook)()
+					}
 					matched, errClose := writer.closeForUpstreamError(replayErr)
 					if !matched {
 						_ = conn.Close()
