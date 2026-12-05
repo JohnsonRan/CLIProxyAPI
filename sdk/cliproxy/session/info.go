@@ -344,12 +344,20 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 
 	var parentCandidate, claudeSessionID, claudeParentID, claudeAgentID string
-	if len(payload) > 0 {
-		userID := strings.TrimSpace(root.Get("metadata.user_id").String())
-		if userID == "" && hasNestedReq {
-			userID = strings.TrimSpace(reqRoot.Get("metadata.user_id").String())
+	var claudeParsed bool
+	claudeIdentities := func() (string, string, string) {
+		if !claudeParsed {
+			metadata := root.Get("metadata")
+			userID := strings.TrimSpace(getFirstWinsObjectField(metadata, "user_id").String())
+			if userID == "" && hasNestedReq {
+				userID = strings.TrimSpace(reqRoot.Get("metadata.user_id").String())
+			}
+			claudeSessionID, claudeParentID, claudeAgentID = parseClaudeMetadataIdentities(userID, metadata)
+			claudeParsed = true
 		}
-		claudeSessionID, claudeParentID, claudeAgentID = parseClaudeMetadataIdentities(userID, root.Get("metadata"))
+		return claudeSessionID, claudeParentID, claudeAgentID
+	}
+	if len(payload) > 0 {
 		for _, p := range []string{
 			// Standard session / thread parent keys
 			"parent_session_id", "parentSessionId", "parentSessionID",
@@ -410,7 +418,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			}
 		}
 		if parentCandidate == "" {
-			parentCandidate = claudeParentID
+			_, parentCandidate, _ = claudeIdentities()
 		}
 	}
 
@@ -431,7 +439,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			}
 		}
 		if agentID == "" {
-			agentID = claudeAgentID
+			_, _, agentID = claudeIdentities()
 		}
 		parentAgentID := sessionHeaderValue(headers, "X-Claude-Code-Parent-Agent-Id")
 		if parentAgentID == "" && root.Exists() {
@@ -468,7 +476,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 
 	// 2. Claude Code metadata.user_id in payload (outranks generic headers)
 	if len(payload) > 0 {
-		if sid, parentSID, agentID := claudeSessionID, claudeParentID, claudeAgentID; sid != "" {
+		if sid, parentSID, agentID := claudeIdentities(); sid != "" {
 			info.ClientType = "claude"
 			if agentID == "" {
 				agentID = sessionHeaderValue(headers, "X-Claude-Code-Agent-Id")
