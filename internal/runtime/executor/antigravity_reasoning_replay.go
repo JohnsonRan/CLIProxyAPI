@@ -2518,11 +2518,16 @@ func (f *antigravityReplayContextFingerprints) at(beforeContentIndex int) string
 			if f.ignoreThoughtParts && isAntigravityReasoningOnlyPart(part) {
 				continue
 			}
-			partDoc := ojson.NewDoc([]byte(part.Raw))
-			for _, signaturePath := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
-				_ = partDoc.Delete(signaturePath)
+			raw := []byte(part.Raw)
+			// Every signature key contains "hought" unless a \u escape spells it.
+			if strings.Contains(part.Raw, "hought") || strings.Contains(part.Raw, `\u`) {
+				partDoc := ojson.NewDoc(raw)
+				for _, signaturePath := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
+					_ = partDoc.Delete(signaturePath)
+				}
+				raw = partDoc.Bytes()
 			}
-			f.write(antigravityCanonicalReplayJSON(partDoc.Bytes()))
+			f.write(antigravityCanonicalReplayJSON(raw))
 			f.writeByte(0)
 		}
 		f.sums = append(f.sums, f.sum())
