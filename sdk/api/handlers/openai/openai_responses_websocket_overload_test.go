@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -852,7 +851,7 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	}
 }
 
-func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
+func TestResponsesWebsocketTerminalCloseHandsOffToActiveDataWrite(t *testing.T) {
 	createdPayload := []byte(`{"type":"response.created","response":{"id":"resp-active-write-1","status":"in_progress","output":[]}}`)
 
 	cases := []struct {
@@ -906,50 +905,31 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				}
 				writer := newResponsesWebsocketWriter(conn)
 
-				// Simulate an in-flight writeResponsesWebsocketPayload holding writeMu.
+				defer func() { _ = conn.Close() }()
 				writer.writeMu.Lock()
-				if errWrite := conn.WriteMessage(websocket.TextMessage, createdPayload); errWrite != nil {
-					writer.writeMu.Unlock()
-					serverErrCh <- errWrite
-					return
-				}
-
-				type closeResult struct {
-					wrote bool
-					err   error
-				}
-				closeDone := make(chan closeResult, 1)
-				go func() {
-					wrote, errClose := tc.closeFn(writer)
-					closeDone <- closeResult{wrote: wrote, err: errClose}
-				}()
-
-				deadline := time.Now().Add(time.Second)
-				for !writer.closing.Load() && time.Now().Before(deadline) {
-					runtime.Gosched()
-				}
-				if !writer.closing.Load() {
-					writer.writeMu.Unlock()
-					serverErrCh <- errors.New("terminal close did not claim closing state")
-					return
-				}
-
-				// Ensure the terminal closer waits while writeMu is held instead of returning early.
-				select {
-				case res := <-closeDone:
-					writer.writeMu.Unlock()
-					serverErrCh <- fmt.Errorf("terminal close returned early while writeMu held: wrote=%t err=%v", res.wrote, res.err)
-					return
-				case <-time.After(25 * time.Millisecond):
-				}
-
-				writer.writeMu.Unlock()
-				res := <-closeDone
-				if !res.wrote || res.err != nil {
-					serverErrCh <- fmt.Errorf("terminal close after writeMu unlock failed: wrote=%t err=%v", res.wrote, res.err)
-					return
-				}
-				serverErrCh <- nil
+				defer writer.writeMu.Unlock()
+				serverErrCh <- writer.writeLocked(responsesWebsocketWriteData, func() error {
+					if errWrite := conn.WriteMessage(websocket.TextMessage, createdPayload); errWrite != nil {
+						return errWrite
+					}
+					// Do not finish the data write until the closer returns. The
+					// writer must then flush the handed-off terminal frames itself.
+					closeDone := make(chan error, 1)
+					go func() {
+						wrote, errClose := tc.closeFn(writer)
+						if !wrote || errClose != nil {
+							closeDone <- fmt.Errorf("terminal close did not hand off: wrote=%t err=%v", wrote, errClose)
+							return
+						}
+						closeDone <- nil
+					}()
+					select {
+					case errClose := <-closeDone:
+						return errClose
+					case <-time.After(5 * time.Second):
+						return errors.New("terminal close blocked on the active data writer")
+					}
+				})
 			}))
 			defer server.Close()
 
