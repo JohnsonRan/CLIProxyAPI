@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -38,7 +39,7 @@ func TestRegisterModelsForAuth_CredentialAllowedModels(t *testing.T) {
 	}
 	for _, id := range ids {
 		base := strings.TrimPrefix(id, "team/")
-		if !matchWildcard("gemini-2.5-*", base) {
+		if !modelconfig.MatchExcludedModelPattern("gemini-2.5-*", base) {
 			t.Errorf("model %q registered outside the allow-list", id)
 		}
 		if base == "gemini-2.5-flash" {
