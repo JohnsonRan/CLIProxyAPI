@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -697,7 +698,9 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	gin.SetMode(gin.TestMode)
 
 	ownerPaused := make(chan struct{})
-	releaseOwner := make(chan struct{})
+	ownerReleased := make(chan struct{})
+	releaseOwner := sync.OnceFunc(func() { close(ownerReleased) })
+	defer releaseOwner()
 	deferEntered := make(chan struct{})
 	var pauseOnce atomic.Bool
 	var deferOnce atomic.Bool
@@ -705,15 +708,18 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	hook := func() {
 		if pauseOnce.CompareAndSwap(false, true) {
 			close(ownerPaused)
-			<-releaseOwner
+			<-ownerReleased
 		}
 	}
-	responsesWebsocketBeforeTerminalWriteHook.Store(&hook)
+	// Pause the close caller, not the data writer that may inherit its terminal
+	// write and is also responsible for reaching the handler defer.
+	responsesWebsocketAfterTerminalCloseClaimHook.Store(&hook)
 	t.Cleanup(func() {
-		responsesWebsocketBeforeTerminalWriteHook.Store(nil)
+		responsesWebsocketAfterTerminalCloseClaimHook.Store(nil)
 	})
 
 	streamErrCh := make(chan error, 1)
+	defer close(streamErrCh)
 	subscribedCh := make(chan string, 1)
 	disconnectErr := issue8663StatusError{
 		status: http.StatusBadGateway,
@@ -823,7 +829,7 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	}
 
 	// 3. Release the disconnect writer and verify the handler waited instead of tearing down conn early.
-	close(releaseOwner)
+	releaseOwner()
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	msgType, errFrame, errRead := conn.ReadMessage()

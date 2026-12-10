@@ -50,9 +50,9 @@ const (
 
 var responsesWebsocketCompressionEnabled atomic.Bool
 
-// responsesWebsocketBeforeTerminalWriteHook is an optional test-only hook invoked
-// after terminal close ownership is claimed and before writing terminal frames.
-var responsesWebsocketBeforeTerminalWriteHook atomic.Pointer[func()]
+// responsesWebsocketAfterTerminalCloseClaimHook is a test-only hook run by the
+// close caller before it can hand the terminal write off to an active data writer.
+var responsesWebsocketAfterTerminalCloseClaimHook atomic.Pointer[func()]
 
 // responsesWebsocketBeforeReplayCloseHook and
 // responsesWebsocketAfterDisconnectSubscriberHook are test-only hooks for
@@ -410,9 +410,6 @@ func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error
 
 func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte, closeCode int, closeReason string) (bool, error) {
 	return w.closeWithTerminalWrite(func() error {
-		if hook := responsesWebsocketBeforeTerminalWriteHook.Load(); hook != nil && *hook != nil {
-			(*hook)()
-		}
 		errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
 		if errWrite == nil && closeCode > 0 {
 			closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
@@ -430,6 +427,9 @@ func (w *responsesWebsocketWriter) closeWithTerminalWrite(write func() error) (b
 	}
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
+	}
+	if hook := responsesWebsocketAfterTerminalCloseClaimHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
 	var errWrite, errClose error
 	switch finish, errFinish := w.finishClose(func() {
