@@ -79,15 +79,18 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if errMsg := h.scopePluginExecutor(ctx, originalRequestedModel, routeDecision.ExecutorPluginID); errMsg != nil {
+			return nil, nil, errMsg
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
 	var errMsg *interfaces.ErrorMessage
 	normalizedModel := modelName
 	if decisions {
-		providers, errMsg = h.decisionsModelProviders(modelName, execOptions.ForcedProvider)
+		providers, errMsg = h.scopedDecisionsProviders(ctx, modelName, originalRequestedModel, execOptions.ForcedProvider)
 	} else {
-		providers, normalizedModel, errMsg = h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
+		providers, normalizedModel, errMsg = h.scopedProvidersForExecution(ctx, modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
 		providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
 	}
 	if errMsg != nil {
@@ -187,9 +190,12 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, false, alt, execOptions)
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if errMsg := h.scopePluginExecutor(ctx, originalRequestedModel, routeDecision.ExecutorPluginID); errMsg != nil {
+			return nil, nil, errMsg
+		}
 		return h.countWithPluginExecutor(ctx, handlerType, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
-	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions, ctx)
+	providers, normalizedModel, errMsg := h.scopedProvidersForExecution(ctx, modelName, originalRequestedModel, false, routeDecision, execOptions)
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}
