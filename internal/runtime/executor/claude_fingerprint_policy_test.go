@@ -1534,3 +1534,136 @@ func TestClaudeExecutor_GlobalDisableClaudeCloakModePreservesConfirmedCallerIden
 		t.Fatalf("Anthropic-Beta = %q, want preserved claude-code-20250219", got)
 	}
 }
+
+func TestOfficialAPIKeyWithEmptyOrAutoCloakConfigDoesNotCloak(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"", "auto"} {
+		cfg := &config.Config{
+			ClaudeKey: []config.ClaudeKey{{
+				APIKey: "sk-ant-usr-test-key",
+				Cloak:  &config.CloakConfig{Mode: mode, StrictMode: false},
+			}},
+		}
+		auth := &cliproxyauth.Auth{
+			Attributes: map[string]string{"api_key": "sk-ant-usr-test-key"},
+		}
+		policy, _ := resolveClaudeWirePolicy(cfg, auth, "sk-ant-usr-test-key", false)
+		if policy.Cloak {
+			t.Fatalf("resolveClaudeWirePolicy(mode=%q) Cloak = true, want false for official API key without explicit cloak settings", mode)
+		}
+	}
+}
+
+func TestOfficialAPIKeyWithExplicitCloakProfileSettings(t *testing.T) {
+	t.Parallel()
+
+	const apiKey = "sk-ant-usr-test-key"
+	for _, tt := range []struct {
+		name  string
+		cloak *config.CloakConfig
+		attrs map[string]string
+		want  bool
+	}{
+		{name: "key entrypoint", cloak: &config.CloakConfig{Entrypoint: "sdk-cli"}, want: true},
+		{name: "key inline prefix", cloak: &config.CloakConfig{SystemPromptPrefix: "prefix"}, want: true},
+		{name: "key prefix file", cloak: &config.CloakConfig{SystemPromptPrefixFile: "prefix.txt"}, want: true},
+		{name: "attribute entrypoint", attrs: map[string]string{"cloak_entrypoint": "sdk-cli"}, want: true},
+		{name: "attribute inline prefix", attrs: map[string]string{"cloak_system_prompt_prefix": "prefix"}, want: true},
+		{name: "key cache TTL", cloak: &config.CloakConfig{CacheTTL: "5m"}, want: true},
+		{name: "attribute cache TTL", attrs: map[string]string{"cloak_cache_ttl": "5m"}, want: true},
+		{name: "key reminder enabled", cloak: &config.CloakConfig{CallerSystemAsReminder: new(true)}, want: true},
+		{name: "key reminder disabled", cloak: &config.CloakConfig{CallerSystemAsReminder: new(false)}},
+		{name: "attribute reminder enabled", attrs: map[string]string{"cloak_caller_system_as_reminder": "true"}, want: true},
+		{name: "attribute reminder disabled", attrs: map[string]string{"cloak_caller_system_as_reminder": "false"}},
+		{name: "blank key settings", cloak: &config.CloakConfig{Mode: "auto", Entrypoint: " ", SystemPromptPrefix: " ", SystemPromptPrefixFile: " "}},
+		{name: "blank attribute settings", attrs: map[string]string{"cloak_mode": "auto", "cloak_entrypoint": " ", "cloak_system_prompt_prefix": " "}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: apiKey, Cloak: tt.cloak}}}
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": apiKey}}
+			for key, value := range tt.attrs {
+				auth.Attributes[key] = value
+			}
+			policy, _ := resolveClaudeWirePolicy(cfg, auth, apiKey, false)
+			if policy.Cloak != tt.want {
+				t.Fatalf("resolveClaudeWirePolicy() Cloak = %v, want %v", policy.Cloak, tt.want)
+			}
+		})
+	}
+}
+
+func TestOfficialAPIKeyWithSensitiveWordsReplaceCloaks(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "sk-ant-usr-test-key",
+			Cloak: &config.CloakConfig{
+				Mode:                  "auto",
+				SensitiveWordsReplace: map[string]string{"secret": "redacted"},
+			},
+		}},
+	}
+	auth := &cliproxyauth.Auth{
+		Attributes: map[string]string{"api_key": "sk-ant-usr-test-key"},
+	}
+	policy, _ := resolveClaudeWirePolicy(cfg, auth, "sk-ant-usr-test-key", false)
+	if !policy.Cloak {
+		t.Fatal("resolveClaudeWirePolicy() Cloak = false, want true when sensitive-words-replace opts the API key in")
+	}
+}
+
+func TestOfficialAPIKeyWithSensitivePatternsReplaceCloaks(t *testing.T) {
+	t.Parallel()
+
+	rules := []config.SensitivePatternRule{{Pattern: `secret-\d+`, Replacement: "redacted"}}
+
+	cfg := &config.Config{
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "sk-ant-usr-test-key",
+			Cloak: &config.CloakConfig{
+				Mode:                     "auto",
+				SensitivePatternsReplace: rules,
+			},
+		}},
+	}
+	auth := &cliproxyauth.Auth{
+		Attributes: map[string]string{"api_key": "sk-ant-usr-test-key"},
+	}
+	policy, _ := resolveClaudeWirePolicy(cfg, auth, "sk-ant-usr-test-key", false)
+	if !policy.Cloak {
+		t.Fatal("resolveClaudeWirePolicy() Cloak = false, want true when sensitive-patterns-replace opts the API key in")
+	}
+
+	attrAuth := &cliproxyauth.Auth{
+		Attributes: map[string]string{
+			"api_key":                          "sk-ant-usr-test-key",
+			"cloak_sensitive_patterns_replace": `[{"pattern":"secret-\\d+","replacement":"redacted"}]`,
+		},
+	}
+	policy, _ = resolveClaudeWirePolicy(&config.Config{}, attrAuth, "sk-ant-usr-test-key", false)
+	if !policy.Cloak {
+		t.Fatal("resolveClaudeWirePolicy() Cloak = false, want true when the cloak_sensitive_patterns_replace attribute opts the API key in")
+	}
+}
+
+func TestClassifyClaudeUpstreamErrorPromotesLowCreditBalance400To402(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}`)
+	err := classifyClaudeUpstreamErrorWithCooling(http.StatusBadRequest, nil, body, false)
+	sc, ok := err.(interface {
+		StatusCode() int
+		IsCredentialScoped() bool
+	})
+	if !ok {
+		t.Fatalf("classified error %T does not implement StatusCode/IsCredentialScoped", err)
+	}
+	if sc.StatusCode() != http.StatusPaymentRequired {
+		t.Fatalf("StatusCode() = %d, want %d", sc.StatusCode(), http.StatusPaymentRequired)
+	}
+	if !sc.IsCredentialScoped() {
+		t.Fatal("IsCredentialScoped() = false, want true")
+	}
+}
