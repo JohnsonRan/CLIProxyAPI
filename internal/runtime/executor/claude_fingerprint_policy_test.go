@@ -1572,6 +1572,10 @@ func TestOfficialAPIKeyWithExplicitCloakProfileSettings(t *testing.T) {
 		{name: "attribute inline prefix", attrs: map[string]string{"cloak_system_prompt_prefix": "prefix"}, want: true},
 		{name: "key cache TTL", cloak: &config.CloakConfig{CacheTTL: "5m"}, want: true},
 		{name: "attribute cache TTL", attrs: map[string]string{"cloak_cache_ttl": "5m"}, want: true},
+		{name: "key reminder enabled", cloak: &config.CloakConfig{CallerSystemAsReminder: new(true)}, want: true},
+		{name: "key reminder disabled", cloak: &config.CloakConfig{CallerSystemAsReminder: new(false)}},
+		{name: "attribute reminder enabled", attrs: map[string]string{"cloak_caller_system_as_reminder": "true"}, want: true},
+		{name: "attribute reminder disabled", attrs: map[string]string{"cloak_caller_system_as_reminder": "false"}},
 		{name: "blank key settings", cloak: &config.CloakConfig{Mode: "auto", Entrypoint: " ", SystemPromptPrefix: " ", SystemPromptPrefixFile: " "}},
 		{name: "blank attribute settings", attrs: map[string]string{"cloak_mode": "auto", "cloak_entrypoint": " ", "cloak_system_prompt_prefix": " "}},
 	} {
