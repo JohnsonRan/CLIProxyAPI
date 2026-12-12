@@ -6,14 +6,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/google/uuid"
+	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
 
 const (
@@ -21,7 +22,18 @@ const (
 	claudeDiagnosticsCleanupPeriod  = 15 * time.Minute
 	claudeDiagnosticsMaxEntries     = 4096
 	claudeDiagnosticsEvictBatchSize = 256
+	claudeSessionDatePinKVPrefix    = "cpa:claude:session-date-pin:"
 )
+
+type claudeSessionDatePinKVClient interface {
+	KVGet(ctx context.Context, key string) ([]byte, bool, error)
+	KVSetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+	KVCompareAndSwap(ctx context.Context, key string, expected []byte, expectedExists bool, value []byte, ttl time.Duration) (bool, error)
+}
+
+var currentClaudeSessionDatePinKVClient = func() (claudeSessionDatePinKVClient, bool, error) {
+	return homekv.CurrentKVClient()
+}
 
 var (
 	claudeRequestIDPattern = regexp.MustCompile(`^req_[A-Za-z0-9_-]{1,36}$`)
@@ -31,9 +43,10 @@ var (
 type claudeContextKey string
 
 const (
-	claudeSessionIDContextKey       claudeContextKey = "cpa_claude_session_id"
-	claudeContinuityContextKey      claudeContextKey = "cpa_claude_continuity_ctx"
-	claudeIncomingHeadersContextKey claudeContextKey = "cpa_claude_incoming_headers"
+	claudeSessionIDContextKey        claudeContextKey = "cpa_claude_session_id"
+	claudeDatePinSessionIDContextKey claudeContextKey = "cpa_claude_date_pin_session_id"
+	claudeContinuityContextKey       claudeContextKey = "cpa_claude_continuity_ctx"
+	claudeIncomingHeadersContextKey  claudeContextKey = "cpa_claude_incoming_headers"
 )
 
 // WithIncomingHeaders attaches incoming HTTP headers to ctx.
@@ -62,6 +75,8 @@ type ClaudeContinuityContext struct {
 	PreviousMessageID string
 	PreviousRequestID string
 	PromptID          string
+	PromptIndex       int
+	TurnIndex         int
 	// PinnedDate is the calendar date this session was first seen on. The
 	// cloaked currentDate reminder reuses it so the reminder text stays
 	// byte-stable within a session even when the local date flips mid-session.
@@ -83,6 +98,26 @@ func ClaudeSessionIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	if val, ok := ctx.Value(claudeSessionIDContextKey).(string); ok {
+		return val
+	}
+	return ""
+}
+
+// WithClaudeDatePinSessionID attaches a credential-independent conversation session ID
+// used to keep session date pins stable across credential switches.
+func WithClaudeDatePinSessionID(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeDatePinSessionIDContextKey, sessionID)
+}
+
+// ClaudeDatePinSessionIDFromContext retrieves the date-pin session ID from ctx, if present.
+func ClaudeDatePinSessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val, ok := ctx.Value(claudeDatePinSessionIDContextKey).(string); ok {
 		return val
 	}
 	return ""
@@ -111,6 +146,9 @@ type claudeDiagnosticsEntry struct {
 	previousMessageID string
 	previousRequestID string
 	promptID          string
+	promptIndex       int
+	turnIndex         int
+	hasPrompt         bool
 	pinnedDate        string
 	minimumSequence   uint64
 	committedSequence uint64
@@ -145,24 +183,104 @@ func ClaudeSessionDatePinKey(sessionID string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// LookupClaudeSessionDatePin returns the retained pinned date for a session
-// without creating or refreshing it. Non-positive retention returns "".
-func LookupClaudeSessionDatePin(sessionID string, retention time.Duration) string {
-	if retention <= 0 {
+func claudeSessionDatePinKVKey(pinKey string) string {
+	if pinKey == "" {
 		return ""
 	}
+	return claudeSessionDatePinKVPrefix + pinKey
+}
+
+func normalizeClaudePinnedDate(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) != len("2006-01-02") {
+		return ""
+	}
+	if _, errParse := time.Parse("2006-01-02", trimmed); errParse != nil {
+		return ""
+	}
+	return trimmed
+}
+
+func lookupClaudeSessionDatePinLocked(pinKey string, now time.Time) string {
+	if pinKey == "" {
+		return ""
+	}
+	pin, okPin := claudeDiagnosticsState.datePins[pinKey]
+	if !okPin {
+		return ""
+	}
+	if !pin.expiresAt.IsZero() && now.After(pin.expiresAt) {
+		return ""
+	}
+	return normalizeClaudePinnedDate(pin.date)
+}
+
+func storePermanentClaudeSessionDatePinLocked(pinKey, date string, now time.Time) {
+	if pinKey == "" || date == "" {
+		return
+	}
+	cleanupClaudeDiagnosticsLocked(now)
+	if _, okPin := claudeDiagnosticsState.datePins[pinKey]; !okPin {
+		evictClaudeSessionDatePinsLocked()
+	}
+	claudeDiagnosticsState.datePins[pinKey] = claudeSessionDatePin{
+		date:      date,
+		expiresAt: time.Time{},
+	}
+}
+
+func storePermanentClaudeSessionDatePin(pinKey, date string) {
+	if pinKey == "" || date == "" {
+		return
+	}
+	now := time.Now()
+	claudeDiagnosticsState.Lock()
+	storePermanentClaudeSessionDatePinLocked(pinKey, date, now)
+	claudeDiagnosticsState.Unlock()
+}
+
+// IsClaudeSessionDatePinKVActive reports whether a persistent KV store (local
+// bbolt or Home KV) is configured as the backing store for Claude session date pins.
+func IsClaudeSessionDatePinKVActive() bool {
+	_, kvMode, _ := currentClaudeSessionDatePinKVClient()
+	return kvMode
+}
+
+// LookupClaudeSessionDatePin returns the retained pinned date for a session
+// without creating or refreshing it. When a KV store is active, pins are stored
+// permanently and retention is ignored; otherwise non-positive retention returns "".
+func LookupClaudeSessionDatePin(sessionID string, retention time.Duration) string {
 	pinKey := ClaudeSessionDatePinKey(sessionID)
 	if pinKey == "" {
+		return ""
+	}
+	client, kvMode, errClient := currentClaudeSessionDatePinKVClient()
+	if kvMode {
+		if errClient == nil && client != nil {
+			raw, found, errGet := client.KVGet(context.Background(), claudeSessionDatePinKVKey(pinKey))
+			if errGet == nil {
+				if !found {
+					return ""
+				}
+				pinned := normalizeClaudePinnedDate(string(raw))
+				if pinned != "" {
+					storePermanentClaudeSessionDatePin(pinKey, pinned)
+				}
+				return pinned
+			}
+		}
+		now := time.Now()
+		claudeDiagnosticsState.Lock()
+		defer claudeDiagnosticsState.Unlock()
+		return lookupClaudeSessionDatePinLocked(pinKey, now)
+	}
+	if retention <= 0 {
 		return ""
 	}
 	now := time.Now()
 	claudeDiagnosticsState.Lock()
 	defer claudeDiagnosticsState.Unlock()
-	pin, okPin := claudeDiagnosticsState.datePins[pinKey]
-	if !okPin || now.After(pin.expiresAt) {
-		return ""
-	}
-	return pin.date
+	return lookupClaudeSessionDatePinLocked(pinKey, now)
 }
 
 // IsValidClaudePromptID verifies whether an explicit prompt ID adheres to strict RFC 4122 UUIDv4 semantics.
@@ -195,10 +313,20 @@ func ClaudeDeterministicPromptID(seed string) string {
 // If explicitPromptID is provided and valid, it is adopted. Otherwise if isNewPromptTurn
 // is true (or if no prompt ID exists), a fresh UUIDv4 is generated.
 func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string) {
+	key, sequence, previousMessageID, previousRequestID, promptID, _, _, _ = BeginClaudeContinuityWithCounters(credentialIdentity, sessionID, isNewPromptTurn, explicitPromptID)
+	return key, sequence, previousMessageID, previousRequestID, promptID
+}
+
+// BeginClaudeContinuityWithCounters starts one request generation, computes the
+// first-party cc_prompt_index (0-based per user prompt) and cc_turn_index
+// (1-based within each prompt), and reports whether this continuity generation
+// already has a prior committed response (even when diagnostics filtering
+// omitted previousMessageID and the upstream response lacked a Request-Id).
+func BeginClaudeContinuityWithCounters(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string, promptIndex, turnIndex int, hasPriorCommitted bool) {
 	credentialIdentity = strings.TrimSpace(credentialIdentity)
 	sessionID = strings.TrimSpace(sessionID)
 	if credentialIdentity == "" || sessionID == "" {
-		return "", 0, "", "", ""
+		return "", 0, "", "", "", 0, 1, false
 	}
 	digest := sha256.Sum256([]byte(credentialIdentity + "\x00" + sessionID))
 	key = hex.EncodeToString(digest[:])
@@ -222,26 +350,47 @@ func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn
 
 	activePromptID := entry.promptID
 	explicitPromptID = strings.TrimSpace(explicitPromptID)
-	if explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID) {
-		activePromptID = strings.ToLower(explicitPromptID)
+	explicitValid := explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID)
+	startedNewPrompt := false
+	if explicitValid {
+		normalizedExplicit := strings.ToLower(explicitPromptID)
+		startedNewPrompt = entry.hasPrompt && !strings.EqualFold(normalizedExplicit, entry.promptID)
+		activePromptID = normalizedExplicit
 	} else if isNewPromptTurn || activePromptID == "" {
+		startedNewPrompt = entry.hasPrompt
 		activePromptID = uuid.NewString()
 	}
 
+	if !entry.hasPrompt {
+		promptIndex = 0
+		turnIndex = 1
+	} else if startedNewPrompt {
+		promptIndex = entry.promptIndex + 1
+		turnIndex = 1
+	} else {
+		promptIndex = entry.promptIndex
+		turnIndex = entry.turnIndex + 1
+		if turnIndex < 2 {
+			turnIndex = 2
+		}
+	}
+
+	hasPriorCommitted = entry.committedSequence > 0 || entry.hasPrompt || entry.previousMessageID != "" || entry.previousRequestID != ""
 	claudeDiagnosticsState.nextAccess++
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
 	entry.expiresAt = now.Add(claudeDiagnosticsTTL)
 	claudeDiagnosticsState.entries[key] = entry
-	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID
+	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID, promptIndex, turnIndex, hasPriorCommitted
 }
 
 // PinClaudeSessionDate returns the calendar date pinned for a session,
 // recording date on the first call and returning the pinned value on later
-// calls. A non-positive retention keeps the legacy continuity-scoped pin,
-// whose lifetime follows claudeDiagnosticsTTL. A positive retention stores
-// the pin separately under a session-only key, so continuity expiry or a
-// credential switch cannot re-anchor it before the retention expires. An
-// unknown continuity key returns date unchanged, matching per-request dates.
+// calls. When a KV store is active, the pin is persisted permanently under a
+// session-only KV key and retention is ignored. Otherwise, a non-positive
+// retention keeps the legacy continuity-scoped pin (whose lifetime follows
+// claudeDiagnosticsTTL) and a positive retention stores the pin in memory
+// under a session-only key for retention. An unknown continuity key returns
+// date unchanged, matching per-request dates.
 func PinClaudeSessionDate(key, sessionID, date string, retention time.Duration) string {
 	key = strings.TrimSpace(key)
 	sessionID = strings.TrimSpace(sessionID)
@@ -249,13 +398,90 @@ func PinClaudeSessionDate(key, sessionID, date string, retention time.Duration) 
 	if key == "" || date == "" {
 		return date
 	}
-	now := time.Now()
+	client, kvMode, errClient := currentClaudeSessionDatePinKVClient()
 	claudeDiagnosticsState.Lock()
-	defer claudeDiagnosticsState.Unlock()
 	entry, okEntry := claudeDiagnosticsState.entries[key]
 	if !okEntry {
+		claudeDiagnosticsState.Unlock()
 		return date
 	}
+	if sessionID != "" && kvMode {
+		pinKey := ClaudeSessionDatePinKey(sessionID)
+		now := time.Now()
+		targetDate := normalizeClaudePinnedDate(date)
+		if l1Date := lookupClaudeSessionDatePinLocked(pinKey, now); l1Date != "" {
+			targetDate = l1Date
+		}
+		if errClient == nil && client != nil {
+			claudeDiagnosticsState.Unlock()
+			ctx := context.Background()
+			kvKey := claudeSessionDatePinKVKey(pinKey)
+			raw, found, errGet := client.KVGet(ctx, kvKey)
+			if errGet == nil && found {
+				if pinned := normalizeClaudePinnedDate(string(raw)); pinned != "" {
+					storePermanentClaudeSessionDatePin(pinKey, pinned)
+					return pinned
+				}
+				if targetDate == "" {
+					return date
+				}
+				swapped, errCAS := client.KVCompareAndSwap(ctx, kvKey, raw, true, []byte(targetDate), 0)
+				if errCAS == nil && swapped {
+					storePermanentClaudeSessionDatePin(pinKey, targetDate)
+					return targetDate
+				}
+				if errCAS == nil && !swapped {
+					if rawRace, foundRace, errRace := client.KVGet(ctx, kvKey); errRace == nil && foundRace {
+						if pinned := normalizeClaudePinnedDate(string(rawRace)); pinned != "" {
+							storePermanentClaudeSessionDatePin(pinKey, pinned)
+							return pinned
+						}
+					}
+				}
+			} else if errGet == nil && !found {
+				if targetDate == "" {
+					return date
+				}
+				written, errSet := client.KVSetNX(ctx, kvKey, []byte(targetDate), 0)
+				if errSet == nil && written {
+					storePermanentClaudeSessionDatePin(pinKey, targetDate)
+					return targetDate
+				}
+				if errSet == nil && !written {
+					if rawRace, foundRace, errRace := client.KVGet(ctx, kvKey); errRace == nil && foundRace {
+						if pinned := normalizeClaudePinnedDate(string(rawRace)); pinned != "" {
+							storePermanentClaudeSessionDatePin(pinKey, pinned)
+							return pinned
+						}
+					}
+				}
+			}
+			claudeDiagnosticsState.Lock()
+			entry, okEntry = claudeDiagnosticsState.entries[key]
+			if !okEntry {
+				claudeDiagnosticsState.Unlock()
+				return date
+			}
+			now = time.Now()
+			if l1Date := lookupClaudeSessionDatePinLocked(pinKey, now); l1Date != "" {
+				targetDate = l1Date
+			}
+		}
+		if targetDate != "" {
+			storePermanentClaudeSessionDatePinLocked(pinKey, targetDate, now)
+			if entry.pinnedDate == "" {
+				entry.pinnedDate = targetDate
+				claudeDiagnosticsState.entries[key] = entry
+			}
+			claudeDiagnosticsState.Unlock()
+			return targetDate
+		}
+		claudeDiagnosticsState.Unlock()
+		return date
+	}
+	defer claudeDiagnosticsState.Unlock()
+
+	now := time.Now()
 	if retention <= 0 || sessionID == "" {
 		if entry.pinnedDate == "" {
 			entry.pinnedDate = date
@@ -270,7 +496,7 @@ func PinClaudeSessionDate(key, sessionID, date string, retention time.Duration) 
 	if !okPin {
 		evictClaudeSessionDatePinsLocked()
 	}
-	if !okPin || now.After(pin.expiresAt) {
+	if !okPin || (!pin.expiresAt.IsZero() && now.After(pin.expiresAt)) {
 		pin.date = date
 	}
 	pin.expiresAt = now.Add(retention)
@@ -292,6 +518,28 @@ func BeginClaudeDiagnostics(credentialIdentity, sessionID string) (key string, s
 // It commits the upstream message ID (msg_01...), request ID (req_01...), and prompt ID (cc_prompt_id).
 // A non-empty messageID is required so incomplete/truncated streams do not advance sequence.
 func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
+	promptID := ""
+	if len(promptIDs) > 0 {
+		promptID = promptIDs[0]
+	}
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, 0, 0, false, true)
+}
+
+// CommitClaudeContinuityWithCounters advances continuity including prompt/turn
+// counters only after a response completes.
+func CommitClaudeContinuityWithCounters(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, true, true)
+}
+
+// CommitClaudeContinuityWithOptions advances continuity after a completed
+// response, allowing callers to skip updating diagnostics.previous_message_id
+// when user payload rules touched diagnostics while still advancing billing
+// request/prompt/turn continuity.
+func CommitClaudeContinuityWithOptions(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, commitCounters, commitMessageID)
+}
+
+func commitClaudeContinuityInternal(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
 	key = strings.TrimSpace(key)
 	messageID = strings.TrimSpace(messageID)
 	requestID = strings.TrimSpace(requestID)
@@ -307,16 +555,27 @@ func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID st
 		return
 	}
 	claudeDiagnosticsState.nextAccess++
-	entry.previousMessageID = messageID
+	if commitMessageID {
+		entry.previousMessageID = messageID
+	}
 	if requestID != "" && claudeRequestIDPattern.MatchString(requestID) {
 		entry.previousRequestID = requestID
 	} else {
 		entry.previousRequestID = ""
 	}
-	if len(promptIDs) > 0 {
-		if pID := strings.TrimSpace(promptIDs[0]); pID != "" && IsValidClaudePromptID(pID) {
-			entry.promptID = strings.ToLower(pID)
+	if pID := strings.TrimSpace(promptID); pID != "" && IsValidClaudePromptID(pID) {
+		entry.promptID = strings.ToLower(pID)
+	}
+	if commitCounters {
+		if promptIndex < 0 {
+			promptIndex = 0
 		}
+		if turnIndex < 1 {
+			turnIndex = 1
+		}
+		entry.promptIndex = promptIndex
+		entry.turnIndex = turnIndex
+		entry.hasPrompt = true
 	}
 	entry.committedSequence = sequence
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
@@ -341,7 +600,7 @@ func cleanupClaudeDiagnosticsLocked(now time.Time) {
 		}
 	}
 	for key, pin := range claudeDiagnosticsState.datePins {
-		if now.After(pin.expiresAt) {
+		if !pin.expiresAt.IsZero() && now.After(pin.expiresAt) {
 			delete(claudeDiagnosticsState.datePins, key)
 		}
 	}
@@ -363,6 +622,11 @@ func evictClaudeSessionDatePinsLocked() {
 		candidates = append(candidates, candidate{key: key, expiresAt: pin.expiresAt})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		iZero := candidates[i].expiresAt.IsZero()
+		jZero := candidates[j].expiresAt.IsZero()
+		if iZero != jZero {
+			return !iZero
+		}
 		return candidates[i].expiresAt.Before(candidates[j].expiresAt)
 	})
 	count := min(claudeDiagnosticsEvictBatchSize, len(candidates))
@@ -621,6 +885,12 @@ func IsClaudeProbeOrHelperRequest(body []byte) bool {
 	return isClaudeProbeRequest(body) || isClaudeTitleHelperRequest(body)
 }
 
+// IsClaudeQuotaProbeRequest reports the max_tokens=1 quota probe alone,
+// excluding the session-title helper that IsClaudeProbeOrHelperRequest also covers.
+func IsClaudeQuotaProbeRequest(body []byte) bool {
+	return isClaudeProbeRequest(body)
+}
+
 // IsClaudeSubagentRequest reports whether the incoming request originates from
 // or represents a Claude Code subagent.
 func IsClaudeSubagentRequest(headers http.Header, body []byte) bool {
@@ -657,6 +927,9 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 	// escaped, so a payload without that token cannot match.
 	if len(payload) == 0 || !jsonMayContainASCII(payload, `"1h"`) || !ojson.ValidBytes(payload) {
 		return false
+	}
+	if topCC := ojson.GetBytesNoCopy(payload, "cache_control"); topCC.IsObject() && topCC.Get("ttl").String() == "1h" {
+		return true
 	}
 	has1h := false
 	checkBlock := func(item ojson.Result) bool {

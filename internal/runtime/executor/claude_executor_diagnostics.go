@@ -6,15 +6,20 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 type claudeDiagnosticsRequestState struct {
-	key      string
-	sequence uint64
-	promptID string
+	key                 string
+	sequence            uint64
+	promptID            string
+	promptIndex         int
+	turnIndex           int
+	hasCounters         bool
+	skipMessageIDCommit bool
 }
 
 func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID string) ([]byte, claudeDiagnosticsRequestState) {
@@ -25,6 +30,16 @@ func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID str
 func injectClaudeDiagnosticsDoc(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID string) claudeDiagnosticsRequestState {
 	key, sequence, previousMessageID, _, promptID := helps.BeginClaudeContinuity(claudeDiagnosticsCredentialIdentity(auth), sessionID, false, "")
 	return injectClaudeDiagnosticsWithStateDoc(doc, key, sequence, previousMessageID, promptID)
+}
+
+func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeContinuityContext) claudeDiagnosticsRequestState {
+	state := injectClaudeDiagnosticsWithStateDoc(doc, cCtx.Key, cCtx.Sequence, cCtx.PreviousMessageID, cCtx.PromptID)
+	if state.key != "" {
+		state.promptIndex = cCtx.PromptIndex
+		state.turnIndex = cCtx.TurnIndex
+		state.hasCounters = true
+	}
+	return state
 }
 
 func injectClaudeDiagnosticsWithStateDoc(doc *ojson.Doc, key string, sequence uint64, previousMessageID string, promptIDs ...string) claudeDiagnosticsRequestState {
@@ -84,6 +99,10 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
+	if state.hasCounters || state.skipMessageIDCommit {
+		helps.CommitClaudeContinuityWithOptions(state.key, state.sequence, messageID, requestID, state.promptID, state.promptIndex, state.turnIndex, state.hasCounters, !state.skipMessageIDCommit)
+		return
+	}
 	helps.CommitClaudeContinuity(state.key, state.sequence, messageID, requestID, state.promptID)
 }
 
@@ -158,8 +177,12 @@ func observeClaudeSSEEvent(rawEvent []byte, messageID *string, completed *bool, 
 		return
 	}
 	observeClaudeStreamJSONPayload(joined, true, messageID, completed)
-	if streamErr != nil && *streamErr == nil && util.ParseGJSONBytesNoCopy(joined).Get("type").String() == "error" {
-		*streamErr = statusErr{code: 502, msg: string(joined)}
+	if streamErr != nil && *streamErr == nil {
+		if util.ParseGJSONBytesNoCopy(joined).Get("type").String() == "error" {
+			*streamErr = statusErr{code: 502, msg: string(joined)}
+		} else if refusalMsg, blocked := clienterror.ClaudePolicyRefusalMessage(joined); blocked {
+			*streamErr = statusErr{code: 400, msg: refusalMsg}
+		}
 	}
 }
 

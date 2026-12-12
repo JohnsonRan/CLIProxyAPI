@@ -106,6 +106,26 @@ var validateOnceModels = []string{
 	"", "gpt-6", "gpt-6(high)", "gpt-6(none)", "gpt-6(auto)", "gpt-6(8192)", "gpt-6(0)", "gpt-6(bogus)",
 }
 
+func TestExtractCodexUsageEffortSource(t *testing.T) {
+	bodies := validateOnceBodies()
+	for _, tt := range []struct {
+		name    string
+		effort  string
+		updated bool
+	}{
+		{"top-effort", "high", false},
+		{"update", "low", true},
+		{"updates-last-wins", "high", true},
+		{"update-empty-effort", "medium", false},
+		{"truncated", "", false},
+	} {
+		effort, updated := ExtractCodexUsageEffort(bodies[tt.name])
+		if effort != tt.effort || updated != tt.updated {
+			t.Errorf("ExtractCodexUsageEffort(%s) = (%q, %t), want (%q, %t)", tt.name, effort, updated, tt.effort, tt.updated)
+		}
+	}
+}
+
 func TestExtractReasoningEffortMatchesLegacy(t *testing.T) {
 	for name, body := range validateOnceBodies() {
 		for _, provider := range validateOnceProviders {
