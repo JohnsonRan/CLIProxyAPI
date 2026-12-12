@@ -3235,6 +3235,7 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	staticModels := registry.GetAntigravityModels()
 	baseModels := filterAntigravityModels(staticModels, hints)
 	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
+	allowed := authAllowedModels(auth)
 	mode := helps.AntigravityAuthMode(auth)
 	business := mode == helps.AntigravityAuthModeBusinessAgentPlatformPaygo || mode == helps.AntigravityAuthModeBusinessLicensedEnterprise
 
@@ -3249,9 +3250,9 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	models := addAntigravityCatalogModelInfos(baseModels, hints, excluded, business)
 	models = synthesizeAntigravityDeprecatedModelInfos(models, staticModels, hints, excluded...)
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
-	models = applyExcludedModels(models, excluded)
+	models = applyAllowedModels(applyExcludedModels(models, excluded), allowed)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
-	models = s.appendPluginModels("antigravity", models, excluded)
+	models = s.appendFilteredPluginModels("antigravity", models, excluded, allowed)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
 	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix), candidates
 }
