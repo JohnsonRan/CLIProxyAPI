@@ -100,7 +100,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	_, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
 	if isAccountQuota {
 		errCode = http.StatusTooManyRequests
@@ -110,6 +110,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		msg:                string(out),
 		credentialScoped:   credentialScoped,
 		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
+		quotaExhausted:     isUsageLimit && errCode == http.StatusTooManyRequests,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.

@@ -1453,6 +1453,25 @@ func parseAntigravityTOSViolation(body []byte) *antigravityTOSViolation {
 	return violation
 }
 
+// antigravityHasExplicitQuotaExhaustedReason reports whether body is a
+// RESOURCE_EXHAUSTED error whose google.rpc.ErrorInfo reason is QUOTA_EXHAUSTED.
+// Keyword matches and long RATE_LIMIT_EXCEEDED delays are not explicit quota
+// exhaustion evidence.
+func antigravityHasExplicitQuotaExhaustedReason(body []byte) bool {
+	if !strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.status").String()), "RESOURCE_EXHAUSTED") {
+		return false
+	}
+	for _, detail := range ojson.GetBytesNoCopy(body, "error.details").Array() {
+		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "QUOTA_EXHAUSTED") {
+			return true
+		}
+	}
+	return false
+}
+
 // parseAntigravityTOSViolationForStatus extracts TOS_VIOLATION appeal metadata
 // for an HTTP 403 response, accepting both full Google RPC 403/PERMISSION_DENIED
 // envelopes and 403 responses with a typed google.rpc.ErrorInfo TOS_VIOLATION
@@ -1501,6 +1520,9 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(headers, body, now); parseErr == nil && retryAfter != nil {
 				err.retryAfter = retryAfter
 			}
+		}
+		if statusCode == http.StatusTooManyRequests {
+			err.quotaExhausted = antigravityHasExplicitQuotaExhaustedReason(body)
 		}
 	} else if statusCode == http.StatusInternalServerError || statusCode == http.StatusBadGateway {
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
