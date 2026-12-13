@@ -22,47 +22,64 @@ func stateNoCopyRequest(history string) []byte {
 		`{"type":"function_call_output","call_id":"c0","output":"ok"},{"type":"function_call","call_id":"c1","name":"retired_tool","arguments":"{}"}]}`)
 }
 
+// stateNoCopyModes covers both tool-winner paths of newClaudeToResponsesState.
+var stateNoCopyModes = []struct {
+	name   string
+	inline bool
+}{
+	{name: "winners", inline: false},
+	{name: "inline-additional-tools", inline: true},
+}
+
 // The state is built from the caller's buffer without copying it, so it must
 // not keep anything that aliases the buffer: overwriting the request after the
 // first chunk must not change the stream.
 func TestClaudeResponsesStateDoesNotAliasTheRequest(t *testing.T) {
-	pristine := stateNoCopyRequest(strings.Repeat("context ", 64))
-	chunks := stateNoCopyChunks()
-	want := runClaudeChunks(pristine, chunks)
+	for _, mode := range stateNoCopyModes {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := WithInlineAdditionalTools(context.Background(), mode.inline)
+			pristine := stateNoCopyRequest(strings.Repeat("context ", 64))
+			chunks := stateNoCopyChunks()
+			want := runClaudeChunks(ctx, pristine, chunks)
 
-	buffer := bytes.Clone(pristine)
-	var param any
-	var got []byte
-	for i, chunk := range chunks {
-		request := pristine
-		if i == 0 {
-			request = buffer
-		}
-		got = append(got, bytes.Join(ConvertClaudeResponseToOpenAIResponses(context.Background(), "m", request, request, chunk, &param), nil)...)
-		if i == 0 {
-			for j := range buffer {
-				buffer[j] = 'x'
+			buffer := bytes.Clone(pristine)
+			var param any
+			var got []byte
+			for i, chunk := range chunks {
+				request := pristine
+				if i == 0 {
+					request = buffer
+				}
+				got = append(got, bytes.Join(ConvertClaudeResponseToOpenAIResponses(ctx, "m", request, request, chunk, &param), nil)...)
+				if i == 0 {
+					for j := range buffer {
+						buffer[j] = 'x'
+					}
+				}
 			}
-		}
-	}
-	if !bytes.Equal(normalizeEvents(t, got), normalizeEvents(t, want)) {
-		t.Fatalf("stream changed after the request buffer was overwritten:\ngot  %s\nwant %s", got, want)
+			if !bytes.Equal(normalizeEvents(t, got), normalizeEvents(t, want)) {
+				t.Fatalf("stream changed after the request buffer was overwritten:\ngot  %s\nwant %s", got, want)
+			}
+		})
 	}
 }
 
 func TestNewClaudeToResponsesStateDoesNotCopyTheRequest(t *testing.T) {
 	request := stateNoCopyRequest(strings.Repeat("context ", 128*1024))
-	allocs := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			newClaudeToResponsesState(request, false)
-		}
-	}).AllocedBytesPerOp()
-	if allocs > int64(len(request))/4 {
-		t.Fatalf("newClaudeToResponsesState allocates %d bytes per call on a %d byte request", allocs, len(request))
+	for _, mode := range stateNoCopyModes {
+		t.Run(mode.name, func(t *testing.T) {
+			allocs := testing.Benchmark(func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					newClaudeToResponsesState(request, false, mode.inline)
+				}
+			}).AllocedBytesPerOp()
+			if allocs > int64(len(request))/4 {
+				t.Fatalf("newClaudeToResponsesState allocates %d bytes per call on a %d byte request", allocs, len(request))
+			}
+		})
 	}
 }
-
 func BenchmarkClaudeResponsesStreamLongHistory(b *testing.B) {
 	request := stateNoCopyRequest(strings.Repeat("context ", 81920))
 	chunks := claudeSSEFixture()
@@ -88,11 +105,11 @@ func stateNoCopyChunks() [][]byte {
 	return append(append(append([][]byte{}, chunks[:last]...), extra...), chunks[last:]...)
 }
 
-func runClaudeChunks(request []byte, chunks [][]byte) []byte {
+func runClaudeChunks(ctx context.Context, request []byte, chunks [][]byte) []byte {
 	var param any
 	var out []byte
 	for _, chunk := range chunks {
-		out = append(out, bytes.Join(ConvertClaudeResponseToOpenAIResponses(context.Background(), "m", request, request, chunk, &param), nil)...)
+		out = append(out, bytes.Join(ConvertClaudeResponseToOpenAIResponses(ctx, "m", request, request, chunk, &param), nil)...)
 	}
 	return out
 }

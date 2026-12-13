@@ -13,16 +13,18 @@ const (
 	AuthSourceObjectStore = "objectstore"
 	AuthSourcePostgres    = "postgres"
 
-	AttributeAPIKey               = "api_key"
-	AttributeAuthKind             = "auth_kind"
-	AttributeCodexAlphaSearch     = "codex_alpha_search"
-	AttributeCodexDisableCloaking = "codex_disable_cloaking"
-	AttributeConfigIndex          = "config_index"
-	AttributePath                 = "path"
-	AttributeRuntimeOnly          = "runtime_only"
-	AttributeSource               = "source"
-	AttributeSourceBackend        = "source_backend"
-	AttributeWeight               = "weight"
+	AttributeAPIKey                      = "api_key"
+	AttributeAuthKind                    = "auth_kind"
+	AttributeCodexAlphaSearch            = "codex_alpha_search"
+	AttributeCodexDisableCloaking        = "codex_disable_cloaking"
+	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
+	AttributeConfigIndex                 = "config_index"
+	AttributeHTTPToWebsockets            = "http_to_websockets"
+	AttributePath                        = "path"
+	AttributeRuntimeOnly                 = "runtime_only"
+	AttributeSource                      = "source"
+	AttributeSourceBackend               = "source_backend"
+	AttributeWeight                      = "weight"
 )
 
 // AuthKind returns the credential kind using explicit metadata first and legacy
@@ -147,5 +149,20 @@ func authMetadataString(auth *Auth, key string) string {
 		return strings.TrimSpace(value)
 	default:
 		return ""
+	}
+}
+
+// CodexModelsForPlan selects a catalog lazily so hosts can use their own
+// model registries without maintaining separate plan mappings.
+func CodexModelsForPlan[T any](plan string, pro, plus, team, free func() []T) []T {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case "plus":
+		return plus()
+	case "team", "business", "go":
+		return team()
+	case "free":
+		return free()
+	default:
+		return pro()
 	}
 }
