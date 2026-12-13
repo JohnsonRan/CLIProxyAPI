@@ -54,6 +54,7 @@ type UsageReporter struct {
 	parentSessionID      string
 	source               string
 	reasoning            string
+	reasoningUpdated     bool
 	serviceTier          string
 	effectiveServiceTier string
 	generate             bool
@@ -446,6 +447,23 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
+}
+
 // SetTranslatedReasoningEffort is retained for existing executor call sites.
 // It captures all post-translation request metadata used by usage records.
 func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format string) {
@@ -807,17 +825,13 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
-	return failFromErrorsWithRules(r.requestScopedErrorRules(), errs...)
-}
-
-func failFromErrors(errs ...error) usage.Failure {
-	return failFromErrorsWithRules(nil, errs...)
-}
-
-func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs ...error) usage.Failure {
+	rules := r.requestScopedErrorRules()
 	for _, err := range errs {
 		if err == nil {
 			continue
+		}
+		if r != nil && r.homeSelection != nil {
+			return cliproxyauth.UsageFailureFromError(r.provider, err, rules)
 		}
 		body := strings.TrimSpace(err.Error())
 		type responseBodyProvider interface {
@@ -836,11 +850,7 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
 		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
-			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {
-				fail.Code = usage.FailureRequestScopedCode
-			} else if action == cliproxyauth.RequestScopedActionStopAndCooldown || action == cliproxyauth.RequestScopedActionContinueAndCooldown {
-				fail.Code = usage.FailureForceCooldownCode
-			}
+			fail.Code = cliproxyauth.RequestScopedActionCode(action)
 		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
 			fail.Code = usage.FailureRequestScopedCode
 		}
@@ -2485,10 +2495,10 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		ImageSize:      pick("image_size", "imageSize", "image_config.image_size", "image_config.imageSize", "generationConfig.imageConfig.imageSize", "generation_config.image_config.image_size", "request.generationConfig.imageConfig.imageSize", "request.generation_config.image_config.image_size", "parameters.sampleImageSize"),
 		AspectRatio:    pick("aspect_ratio", "aspectRatio", "image_config.aspect_ratio", "image_config.aspectRatio", "generationConfig.imageConfig.aspectRatio", "generation_config.image_config.aspect_ratio", "request.generationConfig.imageConfig.aspectRatio", "request.generation_config.image_config.aspect_ratio", "parameters.aspectRatio"),
 		Quality:        pick("quality"),
-		Background:     pick("background"),
-		OutputFormat:   pick("output_format"),
+		Background:     pick("background", "image_config.background", "generationConfig.imageConfig.background", "generation_config.image_config.background", "request.generationConfig.imageConfig.background", "request.generation_config.image_config.background"),
+		OutputFormat:   pick("output_format", "image_config.output_format"),
 		ResponseFormat: pick("response_format"),
-		MimeType:       pick("mime_type", "mimeType", "parameters.outputOptions.mimeType"),
+		MimeType:       pick("mime_type", "mimeType", "image_config.output_mime_type", "image_config.image_output_options.mime_type", "generationConfig.imageConfig.imageOutputOptions.mimeType", "generation_config.image_config.image_output_options.mime_type", "request.generationConfig.imageConfig.imageOutputOptions.mimeType", "request.generation_config.image_config.image_output_options.mime_type", "parameters.outputOptions.mimeType"),
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {
