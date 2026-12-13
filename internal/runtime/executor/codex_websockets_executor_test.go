@@ -3664,3 +3664,97 @@ func TestCodexAutoExecutorAllowsHTTPDownstreamToUseWebsocketUpstream(t *testing.
 		t.Fatalf("expected SSE output from websocket upstream, got: %s", out.String())
 	}
 }
+
+// The downstream bridge is a union with upstream's http_to_websockets flag:
+// "websockets" or the global switch also route HTTP clients over WebSocket.
+func TestCodexHTTPBridgeRouting(t *testing.T) {
+	oauth := func(attrs map[string]string) *cliproxyauth.Auth {
+		return &cliproxyauth.Auth{Provider: "codex", Attributes: attrs, Metadata: map[string]any{"access_token": "oauth-token"}}
+	}
+	apiKey := func(attrs map[string]string) *cliproxyauth.Auth {
+		attrs["api_key"] = "test-key"
+		return &cliproxyauth.Auth{Provider: "codex", Attributes: attrs}
+	}
+	httpToWS := cliproxyauth.AttributeHTTPToWebsockets
+	for _, tc := range []struct {
+		name             string
+		global           bool
+		auth             *cliproxyauth.Auth
+		alt              string
+		wantHTTP, wantWS bool
+	}{
+		{name: "default", auth: oauth(map[string]string{})},
+		{name: "http_to_websockets", auth: apiKey(map[string]string{httpToWS: "true"}), wantHTTP: true},
+		{name: "websockets", auth: apiKey(map[string]string{"websockets": "true"}), wantHTTP: true, wantWS: true},
+		{name: "websockets with false http_to_websockets", auth: apiKey(map[string]string{"websockets": "true", httpToWS: "false"}), wantHTTP: true, wantWS: true},
+		{name: "global oauth", global: true, auth: oauth(map[string]string{}), wantHTTP: true, wantWS: true},
+		{name: "global oauth opted out", global: true, auth: oauth(map[string]string{"websockets": "false"})},
+		{name: "global oauth opted out keeps http_to_websockets", global: true, auth: oauth(map[string]string{"websockets": "false", httpToWS: "true"}), wantHTTP: true},
+		{name: "global skips api keys", global: true, auth: apiKey(map[string]string{})},
+		{name: "compact stays http", auth: apiKey(map[string]string{"websockets": "true", httpToWS: "true"}), alt: "responses/compact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Codex: config.CodexConfig{EnableWebsocketUpstream: tc.global}}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Alt: tc.alt}
+			if got := codexShouldUseWebsocketsForConfig(context.Background(), tc.auth, opts, cfg); got != tc.wantHTTP {
+				t.Errorf("HTTP client over WebSocket = %t, want %t", got, tc.wantHTTP)
+			}
+			wsCtx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+			if got := codexShouldUseWebsocketsForConfig(wsCtx, tc.auth, opts, cfg); got != tc.wantWS {
+				t.Errorf("WebSocket client over WebSocket = %t, want %t", got, tc.wantWS)
+			}
+		})
+	}
+}
+
+// A request bridged by the downstream switches gets the same HTTP option
+// cleanup and handshake fallback as upstream's http_to_websockets.
+func TestCodexDownstreamHTTPBridgeMatchesUpstreamConversion(t *testing.T) {
+	t.Run("request fields", func(t *testing.T) {
+		frames := make(chan []byte, 2)
+		srv, wsHits, _ := newMockCodexHTTPToWSServer(t, func(raw []byte, _ http.Header) []string {
+			frames <- raw
+			return standardCodexWSFrames("ok")
+		}, 0, nil)
+		exec := NewCodexAutoExecutor(&config.Config{})
+		auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": srv.URL, "websockets": "true"}}
+		req := cliproxyexecutor.Request{
+			Model: "gpt-6.3-astra",
+			Payload: []byte(`{"model":"gpt-6.3-astra","store":false,"generate":false,"previous_response_id":"resp_previous",` +
+				`"prompt_cache_retention":"in-memory","safety_identifier":"caller",` +
+				`"stream_options":{"include_usage":true,"reasoning_summary_delivery":"sequential_cutoff"},"input":[{"role":"user","content":"hi"}]}`),
+		}
+		runCodexHTTPToWSRequests(t, exec, context.Background(), auth, req, sdktranslator.FormatOpenAIResponse)
+		if wsHits.Load() != 2 {
+			t.Fatalf("websocket requests = %d, want 2", wsHits.Load())
+		}
+		for _, stream := range []bool{false, true} {
+			body := ojson.GetBytesNoCopy(<-frames, "@this")
+			for _, field := range []string{"generate", "previous_response_id", "prompt_cache_retention", "safety_identifier", "stream_options.include_usage"} {
+				if body.Get(field).Exists() {
+					t.Errorf("stream=%t: unexpected %s: %s", stream, field, body.Raw)
+				}
+			}
+			if (stream && body.Get("stream_options.reasoning_summary_delivery").String() != "sequential_cutoff") ||
+				(!stream && body.Get("stream_options").Exists()) {
+				t.Errorf("stream=%t: unexpected stream_options: %s", stream, body.Get("stream_options").Raw)
+			}
+		}
+	})
+	t.Run("handshake fallback", func(t *testing.T) {
+		srv, wsHits, httpHits := newMockCodexHTTPToWSServer(t, nil, http.StatusNotFound, nil)
+		exec := NewCodexAutoExecutor(&config.Config{Codex: config.CodexConfig{EnableWebsocketUpstream: true}})
+		auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"base_url": srv.URL}, Metadata: map[string]any{"access_token": "oauth-token"}}
+		req := cliproxyexecutor.Request{
+			Model:   "gpt-6.3-astra",
+			Payload: []byte(`{"model":"gpt-6.3-astra","store":false,"input":[{"role":"user","content":"hi"}]}`),
+		}
+		payload := runCodexHTTPToWSRequests(t, exec, context.Background(), auth, req, sdktranslator.FormatOpenAIResponse)
+		if wsHits.Load() != 2 || httpHits.Load() != 2 {
+			t.Fatalf("hits = (ws:%d, http:%d), want (2, 2)", wsHits.Load(), httpHits.Load())
+		}
+		if !strings.Contains(string(payload), "from-http") {
+			t.Fatalf("expected HTTP fallback payload, got: %s", payload)
+		}
+	})
+}

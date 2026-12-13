@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -38,11 +37,11 @@ func NewCodexWebsocketsExecutor(cfg *config.Config) *CodexWebsocketsExecutor {
 	}
 }
 
-// CodexAutoExecutor routes Codex requests to the websocket transport only when:
-//  1. The downstream transport is websocket, and
-//  2. The selected auth enables websockets.
+// CodexAutoExecutor routes Codex requests to the websocket transport when:
+//  1. The downstream transport is websocket and the selected auth enables websockets, or
+//  2. The downstream transport is non-websocket (HTTP) and the selected auth enables http_to_websockets.
 //
-// For non-websocket downstream requests, it always uses the legacy HTTP implementation.
+// Otherwise, it uses the HTTP CodexExecutor implementation.
 type CodexAutoExecutor struct {
 	httpExec *CodexExecutor
 	wsExec   *CodexWebsocketsExecutor
@@ -80,7 +79,7 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("codex auto executor: executor is nil")
 	}
-	if opts.Alt != "responses/compact" && !isCodexOpenAIImageRequest(opts) && codexWebsocketsEnabledForConfig(auth, e.httpExec.cfg) {
+	if codexShouldUseWebsocketsForConfig(ctx, auth, opts, e.httpExec.cfg) {
 		return e.wsExec.Execute(ctx, auth, req, opts)
 	}
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
@@ -93,7 +92,7 @@ func (e *CodexAutoExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return nil, fmt.Errorf("codex auto executor: executor is nil")
 	}
-	if opts.Alt != "responses/compact" && !isCodexOpenAIImageRequest(opts) && codexWebsocketsEnabledForConfig(auth, e.httpExec.cfg) {
+	if codexShouldUseWebsocketsForConfig(ctx, auth, opts, e.httpExec.cfg) {
 		return e.wsExec.ExecuteStream(ctx, auth, req, opts)
 	}
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
@@ -144,43 +143,87 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
 	return e.wsExec.UpstreamDisconnectChan(sessionID)
 }
 
-func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
-	return codexWebsocketsEnabledForConfig(auth, nil)
+func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
+	return codexShouldUseWebsocketsForConfig(ctx, auth, opts, nil)
 }
 
-func codexWebsocketsEnabledForConfig(auth *cliproxyauth.Auth, cfg *config.Config) bool {
-	if auth == nil {
+// codexShouldUseWebsocketsForConfig selects the WebSocket upstream. Compact and
+// image requests stay on HTTP. HTTP clients follow codexHTTPBridgeEnabled.
+func codexShouldUseWebsocketsForConfig(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, cfg *config.Config) bool {
+	if opts.Alt == "responses/compact" || isCodexOpenAIImageRequest(opts) {
 		return false
 	}
-	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed
-			}
-		}
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return codexWebsocketsEnabledForConfig(auth, cfg)
 	}
-	if len(auth.Metadata) > 0 {
-		raw, ok := auth.Metadata["websockets"]
-		if ok && raw != nil {
-			switch v := raw.(type) {
-			case bool:
-				return v
-			case string:
-				parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-				if errParse == nil {
-					return parsed
-				}
-			default:
-			}
-		}
+	return codexHTTPBridgeEnabled(auth, cfg)
+}
+
+func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, "websockets")
+}
+
+// codexWebsocketsEnabledForConfig applies the global enable-websocket-upstream
+// switch to Codex OAuth credentials that do not set "websockets" themselves.
+func codexWebsocketsEnabledForConfig(auth *cliproxyauth.Auth, cfg *config.Config) bool {
+	if enabled, ok := auth.BoolOption("websockets"); ok {
+		return enabled
 	}
-	if cfg != nil && cfg.Codex.EnableWebsocketUpstream &&
+	return cfg != nil && cfg.Codex.EnableWebsocketUpstream && auth != nil &&
 		strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") &&
-		auth.AuthKind() == cliproxyauth.AuthKindOAuth {
-		return true
+		auth.AuthKind() == cliproxyauth.AuthKindOAuth
+}
+
+func codexHTTPToWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, cliproxyauth.AttributeHTTPToWebsockets)
+}
+
+// codexHTTPBridgeEnabled reports whether HTTP clients of auth use the WebSocket
+// upstream. Besides upstream's http_to_websockets flag, the downstream bridge
+// also routes them through "websockets" or the global switch, so a false
+// http_to_websockets never disables a bridge enabled by those settings.
+func codexHTTPBridgeEnabled(auth *cliproxyauth.Auth, cfg *config.Config) bool {
+	return codexHTTPToWebsocketsEnabled(auth) || codexWebsocketsEnabledForConfig(auth, cfg)
+}
+
+func codexAuthBoolFlag(auth *cliproxyauth.Auth, key string) bool {
+	enabled, _ := auth.BoolOption(key)
+	return enabled
+}
+
+func shouldFallbackCodexHTTPOnDialFailure(respHS *http.Response) bool {
+	if respHS == nil {
+		return false
 	}
-	return false
+	switch respHS.StatusCode {
+	case http.StatusUpgradeRequired,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusNotImplemented,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+func stripWebsocketUpgradeResponseHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	for _, value := range headers.Values("Connection") {
+		for name := range strings.SplitSeq(value, ",") {
+			headers.Del(strings.TrimSpace(name))
+		}
+	}
+	headers.Del("Upgrade")
+	headers.Del("Connection")
+	for key := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "sec-websocket-") {
+			headers.Del(key)
+		}
+	}
 }
 
 // SupportsApplyPatch requires both selectable transports to support the tool.
