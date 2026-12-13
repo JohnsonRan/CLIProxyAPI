@@ -996,7 +996,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
-					isTOSViolationErrorForProvider("antigravity", errCredits) || isAntigravityValidationRequiredError(errCredits) {
+					isTOSViolationErrorForProvider("antigravity", errCredits) ||
+					(!IsRequestScopedContinueError(errCredits) && isAntigravityValidationRequiredError(errCredits)) {
 					return nil, unwrapStoppedStreamError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
@@ -1212,17 +1213,20 @@ func (s *requestAuthIDSet) addDispatched(provider string, scrubbing bool, authID
 	s.mu.Unlock()
 }
 
-func (s *requestAuthIDSet) hasDispatchedOtherLocked(authID string) (hasOther bool, incompatible bool) {
+func (s *requestAuthIDSet) hasDispatchedOtherLocked(authID string) (hasOther bool, hasAntigravity bool, incompatible bool) {
 	authID = strings.TrimSpace(authID)
 	for id, info := range s.dispatched {
 		if id != "" && id != authID {
 			hasOther = true
+			if info.provider == "antigravity" {
+				hasAntigravity = true
+			}
 			if info.provider != "antigravity" || !info.scrubbing {
 				incompatible = true
 			}
 		}
 	}
-	return hasOther, incompatible
+	return hasOther, hasAntigravity, incompatible
 }
 
 func (s *requestAuthIDSet) hasDispatchedOtherThan(authID string) bool {
@@ -1231,7 +1235,7 @@ func (s *requestAuthIDSet) hasDispatchedOtherThan(authID string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hasOther, _ := s.hasDispatchedOtherLocked(authID)
+	hasOther, _, _ := s.hasDispatchedOtherLocked(authID)
 	return hasOther
 }
 
@@ -1464,11 +1468,12 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
 	var hasPriorOther bool
+	var priorDispatchedAntigravity bool
 	var priorDispatchedIncompatible bool
 	if attempts.credential != nil {
 		hasPriorOther = attempts.provider != provider || attempts.credential.ID != auth.ID
 	} else if attempts.signedRequestMaterial {
-		hasPriorOther, priorDispatchedIncompatible = attempts.hasDispatchedOtherLocked(auth.ID)
+		hasPriorOther, priorDispatchedAntigravity, priorDispatchedIncompatible = attempts.hasDispatchedOtherLocked(auth.ID)
 	}
 	authID := strings.TrimSpace(auth.ID)
 	targetScrubbing := executorSupportsAntigravitySignatureScrubbing(executor)
@@ -1480,7 +1485,7 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 			targetScrubbing = true
 		}
 	}
-	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || attempts.signedRequestMaterial) {
+	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || priorDispatchedAntigravity) {
 		if !attempts.allowOrdinaryFailover {
 			return antigravityCredentialReplayError()
 		}
@@ -1694,7 +1699,7 @@ func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexe
 		return sdktranslator.FormatCodex
 	case "antigravity":
 		return sdktranslator.FormatAntigravity
-	case "devin":
+	case "devin", "google-ultra":
 		return sdktranslator.FormatInteractions
 	default:
 		return sdktranslator.FormatOpenAI
@@ -2032,6 +2037,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
+				errPrepare = wrapRequestScopedContinueError(errPrepare)
+			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
 			if isRequestStopError(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
@@ -2188,7 +2196,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
@@ -2386,6 +2394,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
+				errPrepare = wrapRequestScopedContinueError(errPrepare)
+			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
 			if isRequestStopError(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
@@ -2538,7 +2549,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
@@ -2881,7 +2892,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			priorAttempted := requestAttemptedAuthsFromContext(ctx)
 			crossAccountFailover = selection.crossAccount ||
 				isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
-				(priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
+				(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 			var scrubExec ProviderExecutor
 			if strings.TrimSpace(selection.ExecutorPlugin) == "" {
 				scrubExec = selection.Executor
@@ -2978,7 +2989,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				m.MarkResult(execCtx, result)
 			}
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
