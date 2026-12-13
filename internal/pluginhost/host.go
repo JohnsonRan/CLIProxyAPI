@@ -975,6 +975,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	if h.modelStreams != nil {
 		h.modelStreams.closeAll()
 	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closeAll()
+	}
 	h.refreshThinkingProviders(nil)
 	h.RegisterFrontendAuthProviders()
 	for id, request := range loading {
@@ -992,6 +995,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	}
 	if h.modelStreams != nil {
 		h.modelStreams.closeAll()
+	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closeAll()
 	}
 }
 
@@ -1667,6 +1673,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.ResponseInterceptor != nil ||
 		caps.StreamChunkInterceptor != nil ||
 		caps.WebSocketResponseObserver != nil ||
+		caps.CompactionProvider != nil ||
 		caps.ThinkingApplier != nil ||
 		caps.UsagePlugin != nil ||
 		caps.CommandLinePlugin != nil ||
