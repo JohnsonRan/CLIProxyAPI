@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -49,6 +50,50 @@ func TestRegisterModelsForAuth_CredentialAllowedModels(t *testing.T) {
 	// The allow-list matches upstream IDs, so the prefixed route stays available.
 	if !slices.Contains(ids, "team/gemini-2.5-pro") {
 		t.Errorf("expected prefixed allowed model, got %v", ids)
+	}
+}
+
+// A file-backed Codex API key skips config entries and lists the default
+// Codex models; its allow-list still applies to that list.
+func TestRegisterModelsForAuth_CredentialAllowedModelsFileAPIKey(t *testing.T) {
+	var allowedID string
+	defaults := 0
+	for _, model := range registry.GetCodexProModels() {
+		if model == nil {
+			continue
+		}
+		defaults++
+		if allowedID == "" {
+			allowedID = model.ID
+		}
+	}
+	if defaults < 2 {
+		t.Skipf("need at least two default Codex models, got %d", defaults)
+	}
+	service := &Service{cfg: &config.Config{}}
+	auth := &coreauth.Auth{
+		ID:       "auth-codex-file-apikey-allowed",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			coreauth.AttributeAuthKind:      coreauth.AuthKindAPIKey,
+			coreauth.AttributeAPIKey:        "sk-test",
+			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
+			"allowed_models":                strings.ToUpper(allowedID),
+		},
+	}
+	reg := GlobalModelRegistry()
+	reg.UnregisterClient(auth.ID)
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	service.registerModelsForAuth(context.Background(), auth)
+
+	var ids []string
+	for _, model := range reg.GetModelsForClient(auth.ID) {
+		ids = append(ids, model.ID)
+	}
+	if !slices.Equal(ids, []string{allowedID}) {
+		t.Fatalf("registered models = %v, want [%s]", ids, allowedID)
 	}
 }
 

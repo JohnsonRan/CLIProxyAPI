@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestSynthesizeAuthFileAllowedModels(t *testing.T) {
@@ -33,5 +34,22 @@ func TestSynthesizeAuthFileAllowedModels(t *testing.T) {
 				t.Fatalf("allowed_models = %q (present %v), want %q", got, exists, tc.want)
 			}
 		})
+	}
+}
+
+// A file-backed API-key credential keeps both its explicit kind and its allow-list.
+func TestSynthesizeAuthFileAllowedModelsKeepsAPIKeyKind(t *testing.T) {
+	authDir := t.TempDir()
+	ctx := &SynthesisContext{Config: &config.Config{}, AuthDir: authDir, Now: time.Date(2026, time.December, 14, 12, 0, 0, 0, time.UTC)}
+	path := filepath.Join(authDir, "codex-key.json")
+	auths := mustSynthesizeAuthFile(t, ctx, path, `{"type":"codex","auth_kind":"apikey","api_key":"sk-test","allowed_models":["o3"]}`)
+	if len(auths) != 1 {
+		t.Fatalf("got %d auths, want 1", len(auths))
+	}
+	if got := auths[0].AuthKind(); got != coreauth.AuthKindAPIKey {
+		t.Fatalf("AuthKind() = %q, want %q", got, coreauth.AuthKindAPIKey)
+	}
+	if got := auths[0].Attributes["allowed_models"]; got != "o3" {
+		t.Fatalf("allowed_models = %q, want %q", got, "o3")
 	}
 }
