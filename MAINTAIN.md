@@ -14,6 +14,12 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 
 ## Active Patch Branches (Fixed Integration Order)
 
+### Sync to `4481f7901` (2026-12-14)
+
+[Upstream Sync run 49249458290](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/49249458290) stopped at `patch/auth-file-allowed-models`. One patch branch needed an upstream merge:
+
+- `patch/auth-file-allowed-models`: Store the allow-list after the synthesizer inherits the file's `auth_kind` and applies exclusions for the resolved kind (`4481f7901`, Issue [#9043](https://github.com/router-for-me/CLIProxyAPI/issues/9043)). Keep `allowed_models` beside `auth_kind` among the PATCH fields that reject nested paths. Test that file-backed API-key credentials, new in that commit, keep their kind and filter the default models they now register.
+
 ### Sync to `e465cf4fd` (2026-12-13)
 
 [Upstream Sync run 49124701595](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/49124701595) stopped at the Codex bridge. Five patch branches needed upstream merges:
@@ -304,7 +310,7 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 34. **`patch/auth-file-allowed-models`**
     - **Goal**: Restrict an auth file credential to a few models without listing every other model in `excluded_models`.
     - **Scope**: An auth file may carry `allowed_models` (string array; a comma-separated string is read like `excluded_models`; `*` wildcards, case-insensitive). The synthesizer stores it as the `allowed_models` attribute (`ApplyAuthAllowedModelsMeta`); a non-empty list makes model registration keep only matching models, on the main registration path, the Antigravity catalog path (`antigravityModelsForHintsWithConfig`), the plugin-provider path and appended plugin static models (`appendFilteredPluginModels`). Exclusions, credential or global, still apply on top. Like exclusions, rules match upstream model IDs before OAuth aliases and the auth file `prefix`, so `team/gpt-5` stays available when `gpt-5` is allowed. Upload and `PATCH /v8/management/credentials/fields` reject a non-array value; loading keeps the valid entries and warns. An empty list or `null` means unrestricted.
-    - **Known limits**: Auth files only; config-defined API keys already list their models. OpenAI-compatibility registrations (config entries) do not read the attribute.
+    - **Known limits**: Auth files only, including file-backed API-key credentials (`auth_kind: apikey`); config-defined API keys already list their models. OpenAI-compatibility registrations (config entries) do not read the attribute.
     - **Cross-repo**: The panel patch `patch/auth-file-allowed-models` adds the picker to the auth file editor.
     - **Related Upstream Work**: None for credentials (searched `allowed_models`, model whitelist, 白名单, `included_models`, `allowed-models` on 2026-10-21). Issue [#892](https://github.com/router-for-me/CLIProxyAPI/issues/892) (closed): the maintainer considered built-in lists small enough for a blacklist, which no longer holds for the Command Code and discovered catalogs. PR [#2905](https://github.com/router-for-me/CLIProxyAPI/pull/2905) and `patch/client-api-key-models` restrict client API keys, not credentials.
     - **Upstream adaptation** (2026-11-22): Rebased onto `69607634`. Copilot uses provider-qualified model IDs (for example `copilot/alpha`) before OAuth aliases and the credential's configured prefix. Apply the allow-list to those same IDs as exclusions, both for the merged native/static catalog and for per-auth plugin results. Do not append the Copilot static models again after aliases.
