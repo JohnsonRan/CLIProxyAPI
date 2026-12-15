@@ -1085,6 +1085,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	quotaExhaustedCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
+	var blockingReasons CredentialBlockingSummary
 	for _, candidate := range auths {
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
@@ -1098,6 +1099,9 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			if hasQuotaExhaustionEvidence(candidate, checkModel, now) {
 				quotaExhaustedCount++
 			}
+		}
+		if reason != blockReasonDisabled {
+			blockingReasons.RecordCandidate(ctx, candidate, checkModel, now, clientHeaders...)
 		}
 		if reason != blockReasonDisabled && next.After(now) && (earliest.IsZero() || next.Before(earliest)) {
 			earliest = next
@@ -1141,7 +1145,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 				HTTPStatus: http.StatusServiceUnavailable,
 			}, terminalCause)
 		}
-		return nil, newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil
