@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -150,5 +151,46 @@ func TestRegisterModelsForAuth_CredentialAllowedModelsFiltersStaticPluginModels(
 	}
 	if !slices.Equal(ids, []string{pluginStaticCredentialModel}) {
 		t.Fatalf("registered models = %v, want only %q", ids, pluginStaticCredentialModel)
+	}
+}
+
+func TestApplyAllowedModelsAfterAntigravityBareGeminiFamilies(t *testing.T) {
+	hints := antigravityModelCapabilityHints{
+		ModelIDs: map[string]struct{}{
+			"gemini-4-neon-low":  {},
+			"gemini-4-neon-high": {},
+		},
+		catalogModels: map[string]sdkAuth.AntigravityCatalogModel{
+			"gemini-4-neon-low":  {DisplayName: "Gemini 4 Neon (Low)", InputTokenLimit: 1048576, OutputTokenLimit: 65536},
+			"gemini-4-neon-high": {DisplayName: "Gemini 4 Neon (High)", InputTokenLimit: 1048576, OutputTokenLimit: 65536},
+		},
+	}
+	tests := []struct {
+		name    string
+		allowed string
+		want    []string
+	}{
+		// The bare ID resolves to either variant at runtime, so allowing one
+		// variant must not publish it.
+		{name: "variant", allowed: "gemini-4-neon-high", want: []string{"gemini-4-neon-high"}},
+		{name: "bare family", allowed: "gemini-4-neon", want: []string{"gemini-4-neon"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &coreauth.Auth{
+				ID:         "ag-allowed-bare-family",
+				Provider:   "antigravity",
+				Attributes: map[string]string{"allowed_models": tt.allowed},
+			}
+			models, _ := (&Service{}).antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, &config.Config{})
+			ids := make([]string, 0, len(models))
+			for _, m := range models {
+				ids = append(ids, m.ID)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, tt.want) {
+				t.Fatalf("published models = %v, want %v", ids, tt.want)
+			}
+		})
 	}
 }
