@@ -34,13 +34,16 @@ All paths below are relative to `/v8/management`.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config` | GET, PUT, PATCH | Read, replace, or merge the complete configuration as JSON. |
-| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. |
+| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. Pass `?raw=true` on GET to read the exact stored file bytes untouched. |
 | `/config/<section>/<field>` | GET, PUT, PATCH, DELETE | Read or modify a section or field using its path in the v8 tree. |
 
 GET renders the persisted configuration in the v8 layout without migrating the
-file or adding omitted runtime defaults. Successful v8 configuration writes save
-the latest layout; reads and rejected writes leave the file unchanged.
-Historical v8 paths and request bodies remain accepted as aliases.
+file or adding omitted runtime defaults. Pass `raw=true` (or `raw=1`) to
+`GET /config.yaml` to return the exact stored configuration file bytes without
+v8 projection, migration, comment rewriting, or YAML re-encoding. Successful v8
+configuration writes save the latest layout; reads and rejected writes leave the
+file unchanged. Historical v8 paths and request bodies remain accepted as
+aliases.
 
 `server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
 lowercase an explicit UUID. If the resulting identity is missing, null, blank,
@@ -198,6 +201,16 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
+`openapi`. Invalid types and nested alias patches are rejected before saving
+the credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models`, plugin defaults and global rules can still apply.
 
 ## OAuth
 

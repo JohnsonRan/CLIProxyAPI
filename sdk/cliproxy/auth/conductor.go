@@ -109,6 +109,14 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// stateOnly applies credential state transitions (such as disabling an auth
+	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
+	// success reconciliation) without counting a second upstream execution or
+	// emitting a duplicate OnResult hook.
+	stateOnly bool
+	// startedAt records when the upstream attempt started so Windows Modern
+	// Standby readiness only counts remote requests initiated after standby entry.
+	startedAt time.Time
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,
@@ -119,6 +127,10 @@ type Result struct {
 	CredentialVersion uint64
 	// RegistrationEpoch captures the registration epoch under which the request was executed.
 	RegistrationEpoch uint64
+	// StartedAt identifies the dispatch that produced timestamped feedback.
+	StartedAt time.Time
+	// ObservedAt is the original feedback time if supplied by a remote executor.
+	ObservedAt time.Time
 	// ExecutionSeq is the manager-local monotonic sequence assigned when the
 	// execution was dispatched upstream. It orders in-flight executions so a
 	// success dispatched before a cooldown was recorded cannot clear that
@@ -147,6 +159,14 @@ type PluginSchedulerAcrossPriorities interface {
 type PluginSchedulerContinuity interface {
 	HasSchedulerContinuity() bool
 	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
+}
+
+// PluginSessionBindingAdvisor is an optional interface implemented by plugin hosts
+// that advise native session affinity when creating or replacing a binding without
+// taking over full scheduling.
+type PluginSessionBindingAdvisor interface {
+	HasSessionBindingAdvisor() bool
+	AdviseSessionBinding(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
 }
 
 type pluginSchedulerState interface {
@@ -236,6 +256,9 @@ type Manager struct {
 	homePluginExecutors HomePluginExecutorResolver
 	// continuityClock overrides time.Now and timer waiting in unit tests.
 	continuityClock continuityClock
+	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
+	// registry updates or credential replacement right before projection commit.
+	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
 	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
 	homeRuntimeAuths map[string]map[string]*Auth
 	// homeRuntimeAuthOwners prevents a stale selection from clearing a replacement auth.
@@ -275,6 +298,8 @@ type Manager struct {
 	refreshLoop   *authAutoRefreshLoop
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
+	// deferredRefreshLog deduplicates visible refresh deferral logs per credential under m.mu.
+	deferredRefreshLog map[string]deferredRefreshLogEntry
 	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.
 	autoRefreshInFlight int
 	autoRefreshIdleCh   chan struct{}

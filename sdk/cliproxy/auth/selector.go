@@ -18,14 +18,13 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
-	log "github.com/sirupsen/logrus"
-
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
 )
 
 // RoundRobinSelector provides a simple provider scoped round-robin selection strategy.
@@ -801,39 +800,15 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 }
 
 func authPriority(auth *Auth) int {
-	if auth == nil || auth.Attributes == nil {
+	if auth == nil {
 		return 0
 	}
-	raw := strings.TrimSpace(auth.Attributes["priority"])
-	if raw == "" {
-		return 0
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	return parsed
+	return CandidatePriority(auth.Attributes)
 }
 
 func authWeight(auth *Auth) int64 {
-	if auth == nil {
-		return credentialweight.Default
-	}
-	if rawWeight, ok := auth.Attributes[AttributeWeight]; ok && strings.TrimSpace(rawWeight) != "" {
-		weight, errParse := credentialweight.ParseString(rawWeight)
-		if errParse != nil {
-			return 0
-		}
-		return weight
-	}
-	if rawWeight, ok := auth.Metadata[AttributeWeight]; ok {
-		weight, errParse := credentialweight.ParseValue(rawWeight)
-		if errParse != nil {
-			return 0
-		}
-		return weight
-	}
-	return credentialweight.Default
+	weight, _ := auth.RoutingWeight()
+	return weight
 }
 
 func canonicalModelKey(model string) string {
@@ -861,36 +836,10 @@ func sameCanonicalModelKey(left, right string) bool {
 	return leftKey == canonicalModelLookupKey(right)
 }
 
-func authWebsocketsEnabled(auth *Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed
-			}
-		}
-	}
-	if len(auth.Metadata) == 0 {
-		return false
-	}
-	raw, ok := auth.Metadata["websockets"]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
-	case bool:
-		return v
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-		if errParse == nil {
-			return parsed
-		}
-	default:
-	}
-	return false
+// AuthWebsocketsEnabled applies the attribute override before the metadata fallback.
+func AuthWebsocketsEnabled(auth *Auth) bool {
+	enabled, _ := auth.BoolOption("websockets")
+	return enabled
 }
 
 func preferCodexWebsocketAuths(ctx context.Context, provider string, available []*Auth) []*Auth {
@@ -907,7 +856,7 @@ func preferCodexWebsocketAuths(ctx context.Context, provider string, available [
 	wsEnabled := make([]*Auth, 0, len(available))
 	for i := 0; i < len(available); i++ {
 		candidate := available[i]
-		if authWebsocketsEnabled(candidate) {
+		if AuthWebsocketsEnabled(candidate) {
 			wsEnabled = append(wsEnabled, candidate)
 		}
 	}
@@ -1000,7 +949,14 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			}, now, clientHeaders...)
 			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
 		}
-		return nil, newAuthUnavailableError(earliest, now)
+		var blockingReasons CredentialBlockingSummary
+		for _, candidate := range auths {
+			blocked, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
+			if blocked && reason != blockReasonDisabled {
+				blockingReasons.RecordCandidate(ctx, candidate, model, now, clientHeaders...)
+			}
+		}
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, nil, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil
@@ -1105,14 +1061,7 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 // credential that follows the previous pick even when candidates were filtered out in
 // between. An empty lastID starts at the head.
 func successorIndex(available []*Auth, lastID string) int {
-	if lastID == "" {
-		return 0
-	}
-	index := sort.Search(len(available), func(i int) bool { return available[i].ID > lastID })
-	if index >= len(available) {
-		return 0
-	}
-	return index
+	return PickReadyIndex(len(available), lastID, func(i int) string { return available[i].ID }, nil)
 }
 
 // ensureRotationKey ensures the rotation map has capacity for the given key.
@@ -1268,6 +1217,9 @@ func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model stri
 func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model string, now time.Time, ignoreTokenExpiry bool, clientHeaders ...http.Header) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
+	}
+	if UsesPublishedCredentialModels(auth.Provider) {
+		model = resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState).Current
 	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
@@ -1427,7 +1379,7 @@ type SessionAffinitySelector struct {
 	subagentAffinity    bool
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
-	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	rebindOnNeverModels atomic.Pointer[SessionRebindModels]
 }
 
 const (
@@ -1478,16 +1430,20 @@ func NormalizeSessionAffinityRebindOnModels(models []string) []string {
 	return out
 }
 
-func buildSessionAffinityRebindOnModelsSet(models []string) *map[string]struct{} {
+// SessionRebindModels is an immutable policy for model-specific sticky bindings.
+type SessionRebindModels struct{ models map[string]struct{} }
+
+// NewSessionRebindModels compiles model names with the same canonicalization as routing.
+func NewSessionRebindModels(models []string) SessionRebindModels {
 	normalized := NormalizeSessionAffinityRebindOnModels(models)
 	if len(normalized) == 0 {
-		return nil
+		return SessionRebindModels{}
 	}
 	set := make(map[string]struct{}, len(normalized))
 	for _, modelKey := range normalized {
 		set[modelKey] = struct{}{}
 	}
-	return &set
+	return SessionRebindModels{models: set}
 }
 
 // SetRebindOnModels atomically replaces the per-model "never" rebind list
@@ -1496,7 +1452,8 @@ func (s *SessionAffinitySelector) SetRebindOnModels(models []string) {
 	if s == nil {
 		return
 	}
-	s.rebindOnNeverModels.Store(buildSessionAffinityRebindOnModelsSet(models))
+	compiled := NewSessionRebindModels(models)
+	s.rebindOnNeverModels.Store(&compiled)
 }
 
 func (s *SessionAffinitySelector) hasPerModelRebindNever() bool {
@@ -1504,7 +1461,7 @@ func (s *SessionAffinitySelector) hasPerModelRebindNever() bool {
 		return false
 	}
 	modelsPtr := s.rebindOnNeverModels.Load()
-	return modelsPtr != nil && len(*modelsPtr) > 0
+	return modelsPtr != nil && len(modelsPtr.models) > 0
 }
 
 func (s *SessionAffinitySelector) isPerModelRebindNever(model string) bool {
@@ -1512,15 +1469,10 @@ func (s *SessionAffinitySelector) isPerModelRebindNever(model string) bool {
 		return false
 	}
 	modelsPtr := s.rebindOnNeverModels.Load()
-	if modelsPtr == nil || len(*modelsPtr) == 0 {
+	if modelsPtr == nil || len(modelsPtr.models) == 0 {
 		return false
 	}
-	key := canonicalModelLookupKey(model)
-	if key == "" {
-		return false
-	}
-	_, ok := (*modelsPtr)[key]
-	return ok
+	return (*modelsPtr).Mode("", model) == SessionAffinityRebindOnNever
 }
 
 func (s *SessionAffinitySelector) rebindNeverForModel(model string) bool {
@@ -1585,23 +1537,111 @@ func isAuthBlockedByQuotaOrAuthForModel(auth *Auth, model string, now time.Time)
 }
 
 func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) bool {
-	if auth == nil {
-		return true
+	return SessionBindingForRequest(ctx, auth, model, now, SessionCredentialAvailability{}, clientHeaders...) == SessionAllowRebind
+}
+
+type SessionBindingDecision uint8
+
+const (
+	SessionKeepBinding SessionBindingDecision = iota
+	SessionTemporarilyAvoid
+	SessionAllowRebind
+)
+
+// SessionTokenExpiry holds request-specific deadlines without retaining either
+// token in a scheduling projection. A zero deadline means unknown.
+type SessionTokenExpiry struct {
+	active, outer time.Time
+	useSIWC       bool
+}
+
+// SessionTokenExpiry resolves the same JWT and partition deadlines as a full
+// credential. Older tokenless projections may only have an expiry field.
+func (a *Auth) SessionTokenExpiry() SessionTokenExpiry {
+	active, _ := a.AccessTokenExpirationTime()
+	if IsCodexUseSIWC(a) {
+		outer, _ := a.OuterAccessTokenExpirationTime()
+		return SessionTokenExpiry{active: active, outer: outer, useSIWC: true}
 	}
-	if auth.Disabled || auth.Status == StatusDisabled {
-		return true
+	if active.IsZero() {
+		active, _ = a.ExpirationTime()
 	}
-	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
-		return true
+	return SessionTokenExpiry{active: active}
+}
+
+// ForRequest selects the same partition as AccessTokenExpirationTimeForRequest.
+func (e SessionTokenExpiry) ForRequest(ctx context.Context, headers ...http.Header) time.Time {
+	if e.useSIWC && IsCodexClientRequest(ctx, headers...) {
+		return e.outer
 	}
-	if hasUnauthorizedAuthFailure(auth) {
-		return true
+	return e.active
+}
+
+// SessionCredentialAvailability carries acquisition state from a projected credential.
+type SessionCredentialAvailability struct {
+	RefreshBlocked bool
+	ExpiresAt      time.Time
+}
+
+// SessionBindingForRequest separates temporary unavailability from a reason to reassign a binding.
+func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now time.Time, host SessionCredentialAvailability, clientHeaders ...http.Header) SessionBindingDecision {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
+		return SessionAllowRebind
 	}
-	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-		return true
+	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
+		return SessionAllowRebind
+	}
+	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) || hasUnauthorizedAuthFailure(auth) {
+		return SessionAllowRebind
+	}
+	if expiry, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !expiry.After(now) && !expiry.IsZero() {
+		return SessionAllowRebind
+	}
+	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, now, clientHeaders...)
+	globalBlock := auth.Unavailable && (auth.NextRetryAfter.IsZero() || auth.NextRetryAfter.After(now)) && !isAggregatedModelStatesUnavailable(auth, now)
+	if !blocked && !host.RefreshBlocked && !globalBlock {
+		return SessionKeepBinding
+	}
+	if sessionHasRebindState(ctx, auth, model, now, clientHeaders...) {
+		return SessionAllowRebind
+	}
+	return SessionTemporarilyAvoid
+}
+
+func sessionHasRebindState(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) bool {
+	if UsesPublishedCredentialModels(auth.Provider) {
+		model = resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState).Current
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
 		return true
+	}
+	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {
+		if auth.quotaForceCooldownUntil.After(now) || auth.credQuotaForceUntil.After(now) ||
+			auth.authCredentialRebindUntil.After(now) || auth.nonAuthCredentialRebindUntil.After(now) {
+			return true
+		}
+		forceLastErr := auth.LastError
+		if auth.nonAuthCredentialRetryAfter.After(now) && auth.nonAuthCredentialLastError != nil &&
+			!authForce.After(auth.nonAuthCredentialRetryAfter) {
+			forceLastErr = auth.nonAuthCredentialLastError
+		}
+		if forceLastErr == nil || shouldRebindSessionAffinityOnError(forceLastErr) {
+			return true
+		}
+	}
+	if !auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) {
+		// Any credentialRetryAfter extending past nonAuthCredentialRetryAfter
+		// (including when nonAuthCredentialRetryAfter is zero or already expired)
+		// originates from a refresh-clearable 401/invalid_grant credential failure.
+		if auth.credentialRetryAfter.After(auth.nonAuthCredentialRetryAfter) {
+			return true
+		}
+		if auth.authCredentialRebindUntil.After(now) || auth.nonAuthCredentialRebindUntil.After(now) {
+			return true
+		}
+		if auth.nonAuthCredentialLastError == nil || shouldRebindSessionAffinityOnError(auth.nonAuthCredentialLastError) {
+			return true
+		}
 	}
 	if model != "" && len(auth.ModelStates) > 0 {
 		modelKey := canonicalModelLookupKey(model)
@@ -1616,7 +1656,29 @@ func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Aut
 				return true
 			}
 		}
-		return false
+		unavailable := codexRefreshUnavailableForRequest(ctx, auth, now, clientHeaders...)
+		if unavailable && isOrphanedAuthUnavailable(auth, now) {
+			unavailable = false
+		}
+		if !unavailable || isAggregatedModelStatesUnavailable(auth, now) {
+			return false
+		}
+		quota := auth.Quota
+		if auth.Quota.Reason != "credential_quota" && hasAnyModelStateQuotaExceeded(auth) {
+			// Clear the full aggregated quota state (including NextRecoverAt) so another
+			// model's recovery window cannot keep this model blocked after auth cooldown expires.
+			quota = QuotaState{}
+		}
+		authBlocked, _, _ := availabilityBlock(unavailable, quota.Exceeded, auth.NextRetryAfter, quota.NextRecoverAt, now)
+		if !authBlocked {
+			return false
+		}
+		authLastErr := auth.LastError
+		if auth.nonAuthCredentialRetryAfter.After(now) && auth.nonAuthCredentialLastError != nil &&
+			!auth.NextRetryAfter.IsZero() && !auth.NextRetryAfter.After(auth.nonAuthCredentialRetryAfter) {
+			authLastErr = auth.nonAuthCredentialLastError
+		}
+		return isStateBlockedByQuotaOrAuth(unavailable, quota, auth.NextRetryAfter, authLastErr, now)
 	}
 	quota := auth.Quota
 	unavailable := codexRefreshUnavailableForRequest(ctx, auth, now, clientHeaders...)
@@ -1624,9 +1686,62 @@ func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Aut
 		unavailable = false
 	}
 	if len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota" && !unavailable {
-		quota.Exceeded = false
+		quota = QuotaState{}
 	}
-	return isStateBlockedByQuotaOrAuth(unavailable, quota, auth.NextRetryAfter, auth.LastError, now)
+	authLastErr := auth.LastError
+	if auth.nonAuthCredentialRetryAfter.After(now) && auth.nonAuthCredentialLastError != nil &&
+		!auth.NextRetryAfter.IsZero() && !auth.NextRetryAfter.After(auth.nonAuthCredentialRetryAfter) {
+		authLastErr = auth.nonAuthCredentialLastError
+	}
+	return isStateBlockedByQuotaOrAuth(unavailable, quota, auth.NextRetryAfter, authLastErr, now)
+}
+
+// isAggregatedModelStatesUnavailable reports whether auth.Unavailable / auth.NextRetryAfter
+// is explained solely by updateAggregatedAvailability aggregating auth.ModelStates,
+// rather than an independent auth-level block.
+func isAggregatedModelStatesUnavailable(auth *Auth, now time.Time) bool {
+	if auth == nil || len(auth.ModelStates) == 0 {
+		return false
+	}
+	hasState := false
+	hasDisabled := false
+	earliestRetry := time.Time{}
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		hasState = true
+		if state.Status == StatusDisabled {
+			hasDisabled = true
+			continue
+		}
+		if state.Unavailable && state.NextRetryAfter.After(now) {
+			if earliestRetry.IsZero() || state.NextRetryAfter.Before(earliestRetry) {
+				earliestRetry = state.NextRetryAfter
+			}
+			continue
+		}
+		return false
+	}
+	if !hasState {
+		return false
+	}
+	if !earliestRetry.IsZero() {
+		return auth.NextRetryAfter.Equal(earliestRetry)
+	}
+	return hasDisabled && auth.NextRetryAfter.IsZero()
+}
+
+func hasAnyModelStateQuotaExceeded(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	for _, state := range auth.ModelStates {
+		if state != nil && state.Quota.Exceeded {
+			return true
+		}
+	}
+	return false
 }
 
 func isStateBlockedByQuotaOrAuth(unavailable bool, quota QuotaState, nextRetryAfter time.Time, lastErr *Error, now time.Time) bool {
@@ -1963,6 +2078,72 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
 	}
+	explicitBindParams := func(authID string) (string, []string, map[string]string, []sessionAliasCandidate, []string) {
+		var aliasCandidates []sessionAliasCandidate
+		if !aliasAffinityOnly && len(aliasKeys) > 0 {
+			aliasCandidates = make([]sessionAliasCandidate, 0, len(aliasKeys))
+			for idx, aliasKey := range aliasKeys {
+				aliasID := aliasIDs[idx]
+				aliasCandidates = append(aliasCandidates, sessionAliasCandidate{
+					sessionID:           aliasID,
+					cacheKey:            aliasKey,
+					verifiedSameSession: cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, aliasID),
+				})
+			}
+		}
+		primaryKeys := make([]string, 0, 3)
+		primaryKeySessionIDs := make(map[string]string, 3)
+		primaryKeys = append(primaryKeys, canonicalCacheKey)
+		primaryKeySessionIDs[canonicalCacheKey] = canonicalID
+		if cacheKey != canonicalCacheKey {
+			primaryKeys = append(primaryKeys, cacheKey)
+			primaryKeySessionIDs[cacheKey] = primaryID
+		}
+		if fallbackKey != "" && !isSubagent && !isFork {
+			primaryKeys = append(primaryKeys, fallbackKey)
+			primaryKeySessionIDs[fallbackKey] = fallbackID
+		}
+		bindingProvider := canonicalSchedulingProvider(provider)
+		for _, candidate := range auths {
+			if candidate != nil && candidate.ID == authID {
+				if candidateProvider := canonicalSchedulingProvider(executorKeyFromAuth(candidate)); candidateProvider != "" {
+					bindingProvider = candidateProvider
+				}
+				break
+			}
+		}
+		guardedSessionIDs := make([]string, 0, 3+len(aliasIDs))
+		guardedSessionIDs = append(guardedSessionIDs, canonicalID)
+		if primaryID != canonicalID {
+			guardedSessionIDs = append(guardedSessionIDs, primaryID)
+		}
+		if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
+			guardedSessionIDs = append(guardedSessionIDs, fallbackID)
+		}
+		guardedSessionIDs = append(guardedSessionIDs, aliasIDs...)
+		return bindingProvider, primaryKeys, primaryKeySessionIDs, aliasCandidates, guardedSessionIDs
+	}
+	tryBindIfUnchanged := func(authID string, crossAccount bool, replaceableAuthIDs map[string]struct{}, agProviders map[string]struct{}, preferExactModel bool) (bool, concurrentExplicitBinding, bool) {
+		bindingProvider, primaryKeys, primaryKeySessionIDs, aliasCandidates, guardedSessionIDs := explicitBindParams(authID)
+		lookupFallbackID, lookupFallbackKey := "", ""
+		if fallbackKey != "" && !isSubagent && !isFork {
+			lookupFallbackID = fallbackID
+			lookupFallbackKey = fallbackKey
+		}
+		return s.cache.setSessionAliasesPreserveForeignOwnersIfUnchanged(
+			authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount,
+			primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs,
+			replaceableAuthIDs, primaryID, cacheKey, lookupFallbackID, lookupFallbackKey, aliasIDs, aliasKeys, agProviders, preferExactModel, callerScope,
+		)
+	}
+	bindAdoptedPreserveOtherLive := func(authID string, crossAccount bool, replaceableAuthIDs map[string]struct{}, agProviders map[string]struct{}, preferExactModel bool) {
+		bindingProvider, primaryKeys, primaryKeySessionIDs, aliasCandidates, guardedSessionIDs := explicitBindParams(authID)
+		s.cache.setSessionAliasesAdoptedPreserveOtherLiveBindings(
+			authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount,
+			primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs,
+			replaceableAuthIDs, agProviders, preferExactModel, callerScope,
+		)
+	}
 
 	if isKeepalive {
 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
@@ -1970,6 +2151,85 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
+	commitAdvisorBinding := func(
+		proposed *Auth,
+		expectedAuthID string,
+		computeCrossAccount func(selectedAuth *Auth, prevAuthID string, prevXA bool) bool,
+		baseXA bool,
+		logBound func(boundAuth *Auth),
+	) (*Auth, error) {
+		maxConcurrentBindAttempts := 4 + len(aliasIDs)
+		auth := proposed
+		prevAuthID := expectedAuthID
+		prevXA := baseXA
+		replaceableAuthIDs := make(map[string]struct{}, 2)
+		if expectedAuthID != "" {
+			replaceableAuthIDs[expectedAuthID] = struct{}{}
+		}
+		for attempt := 0; attempt < maxConcurrentBindAttempts; attempt++ {
+			crossAccount := computeCrossAccount(auth, prevAuthID, prevXA)
+			_, existing, concurrent := tryBindIfUnchanged(auth.ID, crossAccount, replaceableAuthIDs, agProviders, preferExactModel)
+			if !concurrent {
+				if opts.Metadata != nil && crossAccount {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				logBound(auth)
+				return auth, nil
+			}
+			releaseAffinityReservation(&reservation)
+			existingXA := existing.crossAccount
+			existingAliasOnly := false
+			adopted := adoptCanonicalSessionID(existing.sessionID, existing.aliases)
+			if existing.fromAlias {
+				if isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
+					existingAliasOnly = true
+					aliasAffinityOnly = true
+					existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+				}
+			} else if slices.Contains(existing.aliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
+				existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+			}
+			if existingAuth := pickSchedulerAuthByID(available, existing.authID); existingAuth != nil {
+				if existingXA && opts.Metadata != nil {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, agProviders, preferExactModel)
+				entry.Infof("session-affinity: adopted concurrent binding after advisor | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
+				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
+			}
+			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
+				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, now)
+				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
+				return nil, errBound
+			}
+			if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, now) {
+				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+				if errFailover != nil || failoverAuth == nil {
+					return failoverAuth, errFailover
+				}
+				failoverXA := existingXA || failoverAuth.ID != existing.authID
+				if opts.Metadata != nil && failoverXA {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				entry.Infof("session-affinity: concurrent binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, failoverAuth.ID, provider, model)
+				return failoverAuth, nil
+			}
+			replaceableAuthIDs[existing.authID] = struct{}{}
+			prevAuthID = existing.authID
+			prevXA = prevXA || existingXA
+			var errReserve error
+			auth, errReserve = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+			if errReserve != nil || auth == nil {
+				return auth, errReserve
+			}
+		}
+		crossAccount := computeCrossAccount(auth, prevAuthID, prevXA)
+		if opts.Metadata != nil && crossAccount {
+			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+		}
+		entry.Infof("session-affinity: concurrent binding contention exhausted retries, using selected auth without overwriting cache | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
+		return auth, nil
+	}
 	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
 	if cacheHit {
 		adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
@@ -2010,23 +2270,50 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if err != nil {
 			return nil, err
 		}
-		// Cached auth not available, reselect via fallback selector for even distribution
-		auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+		preserveBinding := s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
+		var (
+			auth          *Auth
+			calledAdvisor bool
+		)
+		if preserveBinding {
+			// Transient failover keeps the existing binding; skip binding-preference advisors.
+			auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+		} else {
+			// Cached auth not available and binding is being replaced.
+			auth, calledAdvisor, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if auth == nil {
 			return nil, nil
 		}
-		crossAccount := cachedCrossAccount || auth.ID != cachedAuthID
-		if opts.Metadata != nil && crossAccount {
-			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
-		}
-		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
+		if preserveBinding {
+			crossAccount := cachedCrossAccount || auth.ID != cachedAuthID
+			if opts.Metadata != nil && crossAccount {
+				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+			}
 			// The binding stays on its credential, so this request's switch is not recorded in it.
 			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
 			return auth, nil
+		}
+		if calledAdvisor {
+			return commitAdvisorBinding(
+				auth,
+				cachedAuthID,
+				func(selectedAuth *Auth, prevAuthID string, prevXA bool) bool {
+					return prevXA || selectedAuth.ID != prevAuthID
+				},
+				cachedCrossAccount,
+				func(boundAuth *Auth) {
+					entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), boundAuth.ID, provider, model)
+				},
+			)
+		}
+		crossAccount := cachedCrossAccount || auth.ID != cachedAuthID
+		if opts.Metadata != nil && crossAccount {
+			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 		}
 		bind(auth.ID, true, crossAccount)
 		entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
@@ -2177,12 +2464,33 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if err != nil {
 		return nil, err
 	}
-	auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+	auth, calledAdvisor, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
 	if err != nil {
 		return nil, err
 	}
 	if auth == nil {
 		return nil, nil
+	}
+	if calledAdvisor {
+		return commitAdvisorBinding(
+			auth,
+			"",
+			func(selectedAuth *Auth, prevAuthID string, prevXA bool) bool {
+				fromAuthID := failedOverFromAuthID
+				if prevAuthID != "" {
+					fromAuthID = prevAuthID
+				}
+				return mergeReleasedCrossAccount(selectedAuth, prevXA || (fromAuthID != "" && selectedAuth.ID != fromAuthID))
+			},
+			inheritedCrossAccount,
+			func(boundAuth *Auth) {
+				if isFork && fallbackID != "" {
+					entry.Infof("session-affinity: fork bound to new auth | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), boundAuth.ID, provider, model)
+				} else {
+					entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), boundAuth.ID, provider, model)
+				}
+			},
+		)
 	}
 	crossAccount := mergeReleasedCrossAccount(auth, inheritedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID))
 	if opts.Metadata != nil && crossAccount {
@@ -2195,6 +2503,124 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 	}
 	return auth, nil
+}
+
+func releaseAffinityReservation(reservation **weightedReservation) {
+	if reservation == nil || *reservation == nil {
+		return
+	}
+	(*reservation).finish(false)
+	*reservation = nil
+}
+
+type advisorDetachedContext struct {
+	parent context.Context
+}
+
+func (c advisorDetachedContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c advisorDetachedContext) Done() <-chan struct{}       { return c.parent.Done() }
+func (c advisorDetachedContext) Err() error                  { return c.parent.Err() }
+func (c advisorDetachedContext) Value(any) any               { return nil }
+
+func detachAdvisorCallbackContext(parent context.Context) context.Context {
+	if parent == nil {
+		return context.Background()
+	}
+	return advisorDetachedContext{parent: parent}
+}
+
+func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
+	ctx context.Context,
+	provider string,
+	model string,
+	opts cliproxyexecutor.Options,
+	available []*Auth,
+	fallbackAuths []*Auth,
+	reservation **weightedReservation,
+) (*Auth, bool, error) {
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, false, errCtx
+		}
+	}
+	advised, calledAdvisor, errAdvise := s.adviseBindingCandidate(ctx, opts, available)
+	if errAdvise != nil {
+		return nil, calledAdvisor, errAdvise
+	}
+	if advised != nil {
+		picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, advised, reservation)
+		return picked, calledAdvisor, errPick
+	}
+	picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+	return picked, calledAdvisor, errPick
+}
+
+func (s *SessionAffinitySelector) adviseBindingCandidate(
+	ctx context.Context,
+	opts cliproxyexecutor.Options,
+	available []*Auth,
+) (*Auth, bool, error) {
+	advisor := sessionBindingAdvisorFromContext(ctx)
+	if advisor == nil || len(available) <= 1 || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return nil, false, nil
+	}
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, false, errCtx
+		}
+	}
+	candidates := sessionBindingAdvisorCandidates(available)
+	if len(candidates) <= 1 {
+		return nil, false, nil
+	}
+	req := pluginapi.SchedulerPickRequest{
+		Candidates: candidates,
+	}
+	advisorCtx := detachAdvisorCallbackContext(ctx)
+
+	resp, handled, errAdvise := advisor.AdviseSessionBinding(advisorCtx, req)
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, true, errCtx
+		}
+	}
+	if errAdvise != nil || !handled || !resp.Handled || resp.Reject || strings.TrimSpace(resp.DelegateBuiltin) != "" {
+		return nil, true, nil
+	}
+	authID := strings.TrimSpace(resp.AuthID)
+	if authID == "" {
+		return nil, true, nil
+	}
+	return pickSchedulerAuthByID(available, authID), true, nil
+}
+
+func sessionBindingAdvisorCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
+	if len(auths) == 0 {
+		return nil
+	}
+	out := make([]pluginapi.SchedulerAuthCandidate, 0, len(auths))
+	for _, auth := range auths {
+		if auth == nil {
+			continue
+		}
+		id := strings.TrimSpace(auth.ID)
+		if id == "" {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+		if provider == "" {
+			provider = strings.ToLower(strings.TrimSpace(executorKeyFromAuth(auth)))
+		}
+		out = append(out, pluginapi.SchedulerAuthCandidate{
+			ID:       id,
+			Provider: provider,
+			Priority: authPriority(auth),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 const (
@@ -2289,6 +2715,7 @@ func isAliasAffinityOnlyMatch(adopted bool, matchedSessionID, canonicalID string
 }
 
 func sessionAffinityCacheKey(provider, sessionID, model, callerScope string) string {
+	provider = canonicalSchedulingProvider(provider)
 	key := provider + "::" + sessionID + "::" + model
 	if callerScope != "" {
 		return callerScope + "\x00" + key
@@ -2735,7 +3162,16 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 	fallbackAuths := highestPriorityAuths(available)
-	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+	var (
+		auth          *Auth
+		calledAdvisor bool
+		errPick       error
+	)
+	if preservedAuthID != "" {
+		auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+	} else {
+		auth, calledAdvisor, errPick = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, reservation)
+	}
 	if errPick != nil {
 		return nil, true, errPick
 	}
@@ -2765,57 +3201,190 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		mergeReleasedLCP(namespace)
 		mergeReleasedLCP(agNamespace)
 	}
-	crossAccount := matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
-	if opts.Metadata != nil && crossAccount {
-		opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
-	}
-	bindAuthID := auth.ID
-	if preservedAuthID != "" {
-		bindAuthID = preservedAuthID
-	}
-	mirrorAG := agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
-	if !mirrorAG && agNamespace != "" && preservedAuthID != "" {
-		// Prevalidated calls omit unavailable credentials from auths; preserve the shared AG mirror anyway.
-		if lcpProvider == "antigravity" || matchedNamespace == agNamespace {
-			mirrorAG = true
-		} else if match.SessionID != "" {
-			if agBinding, okAGBinding := s.matcher.PeekLatestSessionBindingInNamespace(agNamespace, match.SessionID); okAGBinding && agBinding.AuthID == bindAuthID {
-				mirrorAG = true
-			}
-		}
-	}
 	var (
-		bindRes     cliproxysession.MerklePrefixBindResult
-		boundOK     bool
-		primaryGen  uint64
-		agMirrorGen uint64
+		bindRes             cliproxysession.MerklePrefixBindResult
+		boundOK             bool
+		primaryGen          uint64
+		agMirrorGen         uint64
+		crossAccount        bool
+		bindingCrossAccount bool
+		bindAuthID          string
+		mirrorAG            bool
 	)
-	// A transient failover leaves the prefix on its credential; only an earlier switch is kept.
-	bindingCrossAccount := matchedCrossAccount || (crossAccount && preservedAuthID == "")
-	preferredBindSessionID := ""
-	if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) {
-		primaryTargetNS := namespace
-		if mirrorAG && matchedNamespace == agNamespace {
-			primaryTargetNS = agNamespace
+	if calledAdvisor {
+		const maxConcurrentLCPAttempts = 4
+		replaceableAuthIDs := make(map[string]struct{}, 2)
+		if ok && match.AuthID != "" {
+			replaceableAuthIDs[match.AuthID] = struct{}{}
 		}
-		if matchedNamespace == primaryTargetNS {
-			preferredBindSessionID = match.SessionID
-		}
-	}
-	if mirrorAG && matchedNamespace == agNamespace {
-		bindRes, boundOK = s.matcher.BindFingerprintsWithSessionIDIfNotReleased(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, preferredBindSessionID, startGen)
-		agMirrorGen = bindRes.AccessNumber
-		if boundOK && bindRes.SessionID != "" {
-			if primaryBind, okPrimary := s.matcher.BindFingerprintsWithSessionIDIfNotReleased(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID, startGen); okPrimary {
-				primaryGen = primaryBind.AccessNumber
+		for attempt := 0; attempt < maxConcurrentLCPAttempts; attempt++ {
+			crossAccount = matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
+			bindingCrossAccount = matchedCrossAccount || crossAccount
+			bindAuthID = auth.ID
+			mirrorAG = agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
+			primaryTargetNS := namespace
+			secondaryTargetNS := agNamespace
+			if mirrorAG && matchedNamespace == agNamespace {
+				primaryTargetNS = agNamespace
+				secondaryTargetNS = namespace
+			}
+			mirrorSecondary := mirrorAG && secondaryTargetNS != "" && secondaryTargetNS != primaryTargetNS
+			preferredBindSessionID := ""
+			if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) && matchedNamespace == primaryTargetNS {
+				preferredBindSessionID = match.SessionID
+			}
+			var (
+				secondaryRes    cliproxysession.MerklePrefixBindResult
+				existingMatch   cliproxysession.MerklePrefixMatch
+				concurrentNS    string
+				secondaryBound  bool
+				concurrentMatch bool
+			)
+			bindRes, secondaryRes, existingMatch, concurrentNS, boundOK, secondaryBound, concurrentMatch = s.matcher.BindFingerprintsWithSessionIDIfUnchanged(
+				primaryTargetNS, secondaryTargetNS, mirrorSecondary,
+				fingerprints, tailFingerprints, envDigest, minPrefixLength,
+				bindAuthID, preferredBindSessionID, startGen, replaceableAuthIDs,
+			)
+			if !concurrentMatch {
+				if primaryTargetNS == agNamespace {
+					agMirrorGen = bindRes.AccessNumber
+					if secondaryBound {
+						primaryGen = secondaryRes.AccessNumber
+					}
+				} else {
+					primaryGen = bindRes.AccessNumber
+					if secondaryBound {
+						agMirrorGen = secondaryRes.AccessNumber
+					}
+				}
+				if opts.Metadata != nil && crossAccount {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				break
+			}
+			releaseAffinityReservation(reservation)
+			if existingAuth := pickSchedulerAuthByID(available, existingMatch.AuthID); existingAuth != nil {
+				if refreshed, okRefreshed := s.matcher.MatchFingerprintsWithContext(concurrentNS, fingerprints, tailFingerprints, envDigest, minPrefixLength); okRefreshed && refreshed.AuthID == existingAuth.ID {
+					existingMatch = refreshed
+				}
+				if opts.Metadata != nil {
+					if existingMatch.SessionID != "" {
+						opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = existingMatch.SessionID
+						opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = existingMatch.SessionID
+					}
+					if existingMatch.CrossAccount {
+						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+					}
+					if existingMatch.ParentSessionID != "" {
+						opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = existingMatch.ParentSessionID
+					} else {
+						delete(opts.Metadata, cliproxyexecutor.ParentSessionIDMetadataKey)
+					}
+					setLCPAccessGeneration(opts.Metadata, concurrentNS == agNamespace, existingMatch.AccessNumber)
+					if agNamespace != "" && isAntigravityAuth(existingAuth) {
+						opts.Metadata[lcpAntigravityMirrorMetadataKey] = true
+					}
+					if existingMatch.IsFork {
+						opts.Metadata[cliproxyexecutor.IsForkMetadataKey] = true
+						delete(opts.Metadata, cliproxyexecutor.IsCompactionMetadataKey)
+						opts.Metadata[cliproxyexecutor.NodeKindMetadataKey] = "fork"
+					} else if existingMatch.IsCompaction {
+						opts.Metadata[cliproxyexecutor.IsCompactionMetadataKey] = true
+						delete(opts.Metadata, cliproxyexecutor.IsForkMetadataKey)
+						opts.Metadata[cliproxyexecutor.NodeKindMetadataKey] = "compaction"
+					} else {
+						delete(opts.Metadata, cliproxyexecutor.IsForkMetadataKey)
+						delete(opts.Metadata, cliproxyexecutor.IsCompactionMetadataKey)
+						delete(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
+					}
+				}
+				entry.Infof("session-affinity: adopted concurrent LCP binding after advisor | session=%s prefix=%d auth=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.PrefixLength, existingAuth.ID, provider, model)
+				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, reservation)
+				return picked, true, errReserve
+			}
+			if !existingMatch.IsFork && s.rebindNeverForModel(model) {
+				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existingMatch.AuthID, now)
+				entry.Infof("session-affinity: concurrent LCP binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.AuthID, errBound.Code, provider, model)
+				return nil, true, errBound
+			}
+			if !existingMatch.IsFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existingMatch.AuthID, now) {
+				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+				if errFailover != nil || failoverAuth == nil {
+					return failoverAuth, true, errFailover
+				}
+				failoverXA := existingMatch.CrossAccount || failoverAuth.ID != existingMatch.AuthID
+				if opts.Metadata != nil {
+					if failoverXA {
+						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+					}
+					opts.Metadata[lcpSkipOnResultTouchMetadataKey] = true
+				}
+				entry.Infof("session-affinity: concurrent LCP binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.AuthID, failoverAuth.ID, provider, model)
+				return failoverAuth, true, nil
+			}
+			replaceableAuthIDs[existingMatch.AuthID] = struct{}{}
+			failedOverFromAuthID = existingMatch.AuthID
+			matchedCrossAccount = matchedCrossAccount || existingMatch.CrossAccount
+			auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
+			if errPick != nil || auth == nil {
+				return auth, true, errPick
+			}
+			if attempt == maxConcurrentLCPAttempts-1 {
+				crossAccount = matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
+				if opts.Metadata != nil && crossAccount {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				boundOK = false
+				bindRes = cliproxysession.MerklePrefixBindResult{}
 			}
 		}
 	} else {
-		bindRes, boundOK = s.matcher.BindFingerprintsWithSessionIDIfNotReleased(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, preferredBindSessionID, startGen)
-		primaryGen = bindRes.AccessNumber
-		if boundOK && mirrorAG && bindRes.SessionID != "" {
-			if agBind, okAG := s.matcher.BindFingerprintsWithSessionIDIfNotReleased(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID, startGen); okAG {
-				agMirrorGen = agBind.AccessNumber
+		crossAccount = matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
+		if opts.Metadata != nil && crossAccount {
+			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+		}
+		bindAuthID = auth.ID
+		if preservedAuthID != "" {
+			bindAuthID = preservedAuthID
+		}
+		mirrorAG = agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
+		if !mirrorAG && agNamespace != "" && preservedAuthID != "" {
+			// Prevalidated calls omit unavailable credentials from auths; preserve the shared AG mirror anyway.
+			if lcpProvider == "antigravity" || matchedNamespace == agNamespace {
+				mirrorAG = true
+			} else if match.SessionID != "" {
+				if agBinding, okAGBinding := s.matcher.PeekLatestSessionBindingInNamespace(agNamespace, match.SessionID); okAGBinding && agBinding.AuthID == bindAuthID {
+					mirrorAG = true
+				}
+			}
+		}
+		// A transient failover leaves the prefix on its credential; only an earlier switch is kept.
+		bindingCrossAccount = matchedCrossAccount || (crossAccount && preservedAuthID == "")
+		preferredBindSessionID := ""
+		if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) {
+			primaryTargetNS := namespace
+			if mirrorAG && matchedNamespace == agNamespace {
+				primaryTargetNS = agNamespace
+			}
+			if matchedNamespace == primaryTargetNS {
+				preferredBindSessionID = match.SessionID
+			}
+		}
+		if mirrorAG && matchedNamespace == agNamespace {
+			bindRes, boundOK = s.matcher.BindFingerprintsWithSessionIDIfNotReleased(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, preferredBindSessionID, startGen)
+			agMirrorGen = bindRes.AccessNumber
+			if boundOK && bindRes.SessionID != "" {
+				if primaryBind, okPrimary := s.matcher.BindFingerprintsWithSessionIDIfNotReleased(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID, startGen); okPrimary {
+					primaryGen = primaryBind.AccessNumber
+				}
+			}
+		} else {
+			bindRes, boundOK = s.matcher.BindFingerprintsWithSessionIDIfNotReleased(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, preferredBindSessionID, startGen)
+			primaryGen = bindRes.AccessNumber
+			if boundOK && mirrorAG && bindRes.SessionID != "" {
+				if agBind, okAG := s.matcher.BindFingerprintsWithSessionIDIfNotReleased(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID, startGen); okAG {
+					agMirrorGen = agBind.AccessNumber
+				}
 			}
 		}
 	}
@@ -2937,7 +3506,7 @@ func isAntigravityAuthID(auths []*Auth, authID string) bool {
 }
 
 func canonicalLCPProvider(provider string) string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
+	provider = canonicalSchedulingProvider(provider)
 	switch provider {
 	case "google", "gemini":
 		return "gemini"
@@ -3174,6 +3743,40 @@ func (s *SessionAffinitySelector) InvalidateAuthCount(authID string) SessionAffi
 	return res
 }
 
+// InvalidateDisabledAuth removes rebind-eligible session bindings for an
+// automatically disabled credential while preserving bindings protected by
+// global or per-model rebind-on: never policy.
+func (s *SessionAffinitySelector) InvalidateDisabledAuth(authID string) {
+	if s == nil || authID == "" || s.rebindOnNever {
+		return
+	}
+	protectedModels := s.rebindOnNeverModels.Load()
+	if protectedModels == nil || len(protectedModels.models) == 0 {
+		_ = s.InvalidateAuthCount(authID)
+		return
+	}
+	isProtected := func(model string) bool {
+		key := canonicalModelLookupKey(model)
+		if key == "" {
+			return false
+		}
+		_, ok := protectedModels.models[key]
+		return ok
+	}
+	if s.cache != nil {
+		_ = s.cache.InvalidateAuthUnprotectedCount(authID, isProtected)
+	}
+	if s.matcher != nil {
+		_ = s.matcher.InvalidateAuthWhere(authID, func(ns string) bool {
+			_, model, _, ok := parseLCPNamespace(ns)
+			if !ok {
+				return true
+			}
+			return !isProtected(model)
+		})
+	}
+}
+
 // InvalidateSession removes all session-affinity bindings belonging to sessionID
 // across both the cache and LCP layers without disturbing unrelated sessions or
 // subagent bindings.
@@ -3241,7 +3844,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 	if s == nil || s.cache == nil {
 		return "", "unsupported"
 	}
-	provider = strings.TrimSpace(provider)
+	provider = canonicalSchedulingProvider(provider)
 	model = strings.TrimSpace(model)
 	sessionID = strings.TrimSpace(sessionID)
 	if provider == "" || model == "" || sessionID == "" {
@@ -3525,9 +4128,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 				markKeys = append(markKeys, fallbackKey)
 			}
 			s.cache.MarkCrossAccount(markKeys...)
-			if callerScope == "" {
-				s.cache.MarkSessionCrossAccountForAuth(res.AuthID, markSessionIDs...)
-			}
+			s.cache.MarkSessionCrossAccountForScopeAndAuth(callerScope, res.AuthID, markSessionIDs...)
 		}
 		return
 	}
@@ -3857,30 +4458,38 @@ func extractMessageHashIDs(payload []byte) (primaryID, fallbackID string) {
 		}
 	}
 
-	// Gemini format
+	// Gemini format (flat or v1internal request envelope)
 	if systemPrompt == "" && firstUserMsg == "" {
-		sysInstr := ojson.GetBytesNoCopy(payload, "systemInstruction.parts")
-		if sysInstr.Exists() && sysInstr.IsArray() {
-			sysInstr.ForEach(func(_, part ojson.Result) bool {
-				if text := part.Get("text").String(); text != "" && systemPrompt == "" {
-					systemPrompt = truncateString(text, 100)
-					return false
-				}
-				return true
-			})
+		root := util.ParseGJSONBytesNoCopy(payload)
+		geminiRoot := root
+		unwrapped := false
+		if !geminiRoot.Get("contents").IsArray() {
+			if req := geminiRoot.Get("request"); req.Exists() && req.IsObject() {
+				geminiRoot = req
+				unwrapped = true
+			}
 		}
 
-		contents := ojson.GetBytesNoCopy(payload, "contents")
+		contents := geminiRoot.Get("contents")
 		if contents.Exists() && contents.IsArray() {
+			if unwrapped {
+				systemPrompt = extractGeminiSystemPrompt(geminiRoot, root)
+			} else {
+				systemPrompt = extractGeminiSystemPrompt(geminiRoot)
+			}
+
 			contents.ForEach(func(_, msg ojson.Result) bool {
-				role := msg.Get("role").String()
+				role := strings.TrimSpace(msg.Get("role").String())
 				msg.Get("parts").ForEach(func(_, part ojson.Result) bool {
+					if part.Get("thought").Type == ojson.True && part.Get("thought").Bool() {
+						return true
+					}
 					text := part.Get("text").String()
 					if text == "" {
 						return true
 					}
 					switch role {
-					case "user":
+					case "", "user":
 						if firstUserMsg == "" {
 							firstUserMsg = truncateString(text, 100)
 						}
@@ -3985,6 +4594,45 @@ func computeSessionHash(systemPrompt, userMsg, assistantMsg string) string {
 	return fmt.Sprintf("msg:%016x", h.Sum64())
 }
 
+func extractGeminiSystemPrompt(roots ...ojson.Result) string {
+	for _, root := range roots {
+		if !root.Exists() {
+			continue
+		}
+		for _, key := range []string{"systemInstruction", "system_instruction"} {
+			sysInstr := root.Get(key)
+			if !sysInstr.Exists() || sysInstr.Type == ojson.Null {
+				continue
+			}
+			if sysInstr.Type == ojson.String {
+				if text := sysInstr.String(); text != "" {
+					return truncateString(text, 100)
+				}
+				continue
+			}
+			sysParts := sysInstr.Get("parts")
+			if !sysParts.Exists() || !sysParts.IsArray() {
+				continue
+			}
+			var prompt string
+			sysParts.ForEach(func(_, part ojson.Result) bool {
+				if part.Get("thought").Type == ojson.True && part.Get("thought").Bool() {
+					return true
+				}
+				if text := part.Get("text").String(); text != "" {
+					prompt = truncateString(text, 100)
+					return false
+				}
+				return true
+			})
+			if prompt != "" {
+				return prompt
+			}
+		}
+	}
+	return ""
+}
+
 func truncateString(s string, maxLen int) string {
 	if len(s) > maxLen {
 		return s[:maxLen]
@@ -4047,4 +4695,35 @@ func extractResponsesAPIContent(content ojson.Result) string {
 // Deprecated: Use ExtractSessionID instead.
 func extractSessionID(payload []byte) string {
 	return ExtractSessionID(nil, payload, nil)
+}
+
+// ModelAvailability reports the same selection decision used by the standalone
+// scheduler, including the reason and effective deadline for an excluded key.
+func ModelAvailability(auth *Auth, model string, now time.Time) (blocked bool, reason string, next time.Time) {
+	blocked, kind, next := isAuthBlockedForModel(auth, model, now)
+	switch kind {
+	case blockReasonCooldown:
+		reason = "cooldown"
+	case blockReasonDisabled:
+		reason = "disabled"
+	case blockReasonOther:
+		reason = "other"
+	}
+	return
+}
+
+// RebindForFailure reports whether a quota-only session binding can move after this error.
+func RebindForFailure(err *Error) bool { return shouldRebindSessionAffinityOnError(err) }
+
+// Mode resolves the global rebind policy and the per-model override.
+func (models SessionRebindModels) Mode(global, model string) string {
+	if _, ok := models.models[canonicalModelLookupKey(model)]; ok {
+		return SessionAffinityRebindOnNever
+	}
+	return normalizeSessionAffinityRebindOn(global)
+}
+
+// SessionQuotaBlocked reports whether a quota-only binding can be reassigned.
+func SessionQuotaBlocked(auth *Auth, model string, now time.Time) bool {
+	return isAuthBlockedByQuotaOrAuthForModel(auth, model, now)
 }
