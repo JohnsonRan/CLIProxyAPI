@@ -1022,20 +1022,28 @@ func IsCodexUseSIWC(a *Auth) bool {
 	if a == nil {
 		return false
 	}
-	enabled := false
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" && a.Metadata != nil {
+		if rawType, ok := a.Metadata["type"].(string); ok {
+			provider = strings.TrimSpace(rawType)
+		}
+	}
+	if provider != "" && !strings.EqualFold(provider, "codex") {
+		return false
+	}
 	if len(a.Attributes) > 0 {
 		if raw := strings.TrimSpace(a.Attributes["use_siwc"]); raw != "" {
 			if parsed, ok := parseBoolAny(raw); ok {
-				enabled = parsed
+				return parsed
 			}
 		}
 	}
-	if !enabled && a.Metadata != nil {
+	if a.Metadata != nil {
 		if parsed, ok := parseBoolAny(a.Metadata["use_siwc"]); ok {
-			enabled = parsed
+			return parsed
 		}
 	}
-	return enabled
+	return false
 }
 
 // IsCodexClientUserAgent reports whether userAgent identifies a Codex client.
@@ -1115,6 +1123,16 @@ func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...htt
 		return false
 	}
 	return true
+}
+
+// SupportsCodexVideo checks static routing eligibility. Actual app entitlement
+// is determined by the upstream service, not the subscription name.
+func SupportsCodexVideo(ctx context.Context, a *Auth, headers http.Header) bool {
+	if a == nil || a.Provider != "codex" || a.AuthKind() != AuthKindOAuth || a.Attributes["base_url"] != "" || a.Attributes["api_key"] != "" || IsCodexUseSIWCForRequest(ctx, a, headers) {
+		return false
+	}
+	account, _ := a.Metadata["account_id"].(string)
+	return strings.TrimSpace(account) != ""
 }
 
 // OuterExpirationTime extracts the outer credential expiration timestamp, ignoring the nested "siwc" section.
