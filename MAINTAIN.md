@@ -14,6 +14,13 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 
 ## Active Patch Branches (Fixed Integration Order)
 
+### Sync to `88bc4f757` (2026-12-16)
+
+[Upstream Sync run 49761339501](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/49761339501) stopped at `patch/responses-ws-sse-incremental`; a local rebuild found `patch/quota-api` conflicting as well. Two patch branches needed upstream merges:
+
+- `patch/responses-ws-sse-incremental`: Keep upstream's `codexvideo.File` check (`d07379abc`, Codex video uploads) in front of the config-aware WebSocket selection in `CodexAutoExecutor.Execute`, so a downstream HTTP bridge cannot send a video request to the WebSocket upstream. Upstream [#8546](https://github.com/router-for-me/CLIProxyAPI/pull/8546) made the merged WebSocket input a `string`; the `additional_tools` inheritance helper now returns `string` too.
+- `patch/quota-api`: Keep the `observability.quota-api` mapping beside upstream's new `multimedia.codex-video` mapping in `buildV8Paths`.
+
 ### Sync to `466d4c96b` (2026-12-15)
 
 [Upstream Sync run 49518697240](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/49518697240) stopped at `patch/quota-cooldown-fail-fast`; a local rebuild found `patch/auth-file-allowed-models` conflicting as well. Two patch branches needed upstream merges:
