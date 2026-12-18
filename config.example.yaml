@@ -1371,6 +1371,13 @@ oauth:
       # Identifier (agent_name_hint and User-Agent prefix) for Sign in with ChatGPT (SIWC) OAuth and API requests.
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
+      # When true, Codex OAuth credentials use the upstream WebSocket transport (wss://)
+      # even for HTTP/SSE downstream clients (e.g. ZCode, Claude Code, OpenCode). Bridged
+      # HTTP requests fall back to HTTP when the handshake returns 404, 405, 426, 501, 502
+      # or 503. Per-auth "websockets" overrides this. In this fork, per-auth
+      # "websockets": true also bridges HTTP clients, in addition to "http_to_websockets".
+      enable-websocket-upstream: false
+
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests when the client
       # does not send the header. `user-agent` applies to HTTP and websocket requests;
