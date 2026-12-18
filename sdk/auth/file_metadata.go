@@ -57,6 +57,10 @@ func prepareOAuthFileMetadata(metadata map[string]any, strict bool) ([]string, e
 		if _, errAliases := DecodeOAuthModelAliases(metadata["model_aliases"]); errAliases != nil {
 			return nil, errAliases
 		}
+		// Loading keeps the valid entries of a mixed allow-list; writes reject it.
+		if _, errAllowed := ExtractAllowedModelsFromMetadata(metadata); errAllowed != nil {
+			return nil, errAllowed
+		}
 	}
 	excluded, err := ExtractExcludedModelsFromMetadata(metadata)
 	if err != nil {
@@ -496,13 +500,22 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 // is an error. For non-string elements the valid string entries are still returned with the
 // error, so lenient readers can keep the usable rules while strict writers reject the value.
 func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error) {
+	return extractModelRulesFromMetadata(metadata, "excluded_models", "excluded-models")
+}
+
+// ExtractAllowedModelsFromMetadata reads per-account allowed models ("allowed_models") from the
+// OAuth JSON metadata, with the same value rules as ExtractExcludedModelsFromMetadata.
+func ExtractAllowedModelsFromMetadata(metadata map[string]any) ([]string, error) {
+	return extractModelRulesFromMetadata(metadata, "allowed_models", "")
+}
+
+func extractModelRulesFromMetadata(metadata map[string]any, key, legacyKey string) ([]string, error) {
 	if metadata == nil {
 		return nil, nil
 	}
-	key := "excluded_models"
 	raw, ok := metadata[key]
-	if !ok {
-		key = "excluded-models"
+	if !ok && legacyKey != "" {
+		key = legacyKey
 		raw, ok = metadata[key]
 	}
 	if !ok || raw == nil {
@@ -549,13 +562,7 @@ func ApplyAuthExcludedModelsMeta(auth *coreauth.Auth, perKey []string, authKind 
 	if auth == nil {
 		return
 	}
-	seen := make(map[string]struct{})
-	for _, entry := range perKey {
-		if trimmed := strings.TrimSpace(entry); trimmed != "" {
-			seen[strings.ToLower(trimmed)] = struct{}{}
-		}
-	}
-	combined := slices.Sorted(maps.Keys(seen))
+	combined := normalizeModelRules(perKey)
 	hash := diff.ComputeExcludedModelsHash(combined)
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
@@ -570,6 +577,35 @@ func ApplyAuthExcludedModelsMeta(auth *coreauth.Auth, perKey []string, authKind 
 	if authKind != "" {
 		auth.Attributes["auth_kind"] = authKind
 	}
+}
+
+// ApplyAuthAllowedModelsMeta stores the credential's own allowed models ("allowed_models")
+// on an auth entry, replacing any previous value. An empty list removes the attribute, which
+// leaves the credential unrestricted.
+func ApplyAuthAllowedModelsMeta(auth *coreauth.Auth, perKey []string) {
+	if auth == nil {
+		return
+	}
+	combined := normalizeModelRules(perKey)
+	if len(combined) == 0 {
+		delete(auth.Attributes, "allowed_models")
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["allowed_models"] = strings.Join(combined, ",")
+}
+
+// normalizeModelRules trims, lowercases, deduplicates and sorts model rules.
+func normalizeModelRules(rules []string) []string {
+	seen := make(map[string]struct{})
+	for _, entry := range rules {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			seen[strings.ToLower(trimmed)] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // CredentialFields contains non-secret management values shared by credential lists.

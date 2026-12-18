@@ -106,6 +106,12 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		}
 		log.WithError(errMetadata).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
 	}
+	// Invalid per-account rules must not drop an existing credential: keep the valid
+	// entries and warn. Write entry points (upload and PATCH) reject them before persisting.
+	perAccountAllowed, errAllowed := ExtractAllowedModelsFromMetadata(metadata)
+	if errAllowed != nil {
+		log.WithError(errAllowed).Warnf("ignoring invalid allowed models in auth file %s", filepath.Base(fullPath))
+	}
 	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
 	defaultID := fileRelativeAuthID(ctx.AuthDir, fullPath)
 	defaultFileName := filepath.Base(fullPath)
@@ -200,6 +206,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 				}
 				coreauth.InheritFileAuthKind(auth, metadata)
 				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, resolveSynthesizedFileAuthKind(auth))
+				ApplyAuthAllowedModelsMeta(auth, perAccountAllowed)
 				auth.BindFileSnapshot(fullPath, data)
 			}
 			return auths, true, nil
@@ -231,6 +238,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		return nil, false, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
 	}
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, resolveSynthesizedFileAuthKind(a))
+	ApplyAuthAllowedModelsMeta(a, perAccountAllowed)
 	a.BindFileSnapshot(fullPath, data)
 	return []*coreauth.Auth{a}, false, nil
 }
@@ -331,4 +339,9 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 // ExtractExcludedModelsFromMetadata preserves lenient parsing for existing management callers.
 func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error) {
 	return sdkauth.ExtractExcludedModelsFromMetadata(metadata)
+}
+
+// ExtractAllowedModelsFromMetadata preserves lenient parsing for existing management callers.
+func ExtractAllowedModelsFromMetadata(metadata map[string]any) ([]string, error) {
+	return sdkauth.ExtractAllowedModelsFromMetadata(metadata)
 }
