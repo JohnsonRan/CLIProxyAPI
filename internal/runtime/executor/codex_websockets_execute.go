@@ -107,11 +107,12 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
-	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPBridgeEnabled(auth, e.cfg) {
 		normalizeCodexHTTPOptionsDoc(doc, false)
 	} else {
 		_ = doc.Delete("prompt_cache_retention")
 		_ = doc.Delete("safety_identifier")
+		_ = doc.Delete("stream_options")
 	}
 	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
 	if !useSIWC {

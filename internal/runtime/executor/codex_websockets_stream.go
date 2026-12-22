@@ -1030,8 +1030,12 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	}
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPBridgeEnabled(auth, e.cfg) {
 		normalizeCodexHTTPOptionsDoc(doc, true)
+	} else {
+		_ = doc.Delete("prompt_cache_retention")
+		_ = doc.Delete("safety_identifier")
+		_ = doc.Delete("stream_options")
 	}
 	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
 	// Do not let a built-in empty default become caller-provided on the next turn.
