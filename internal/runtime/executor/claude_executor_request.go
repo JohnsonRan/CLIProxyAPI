@@ -1166,7 +1166,9 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		return err
 	}
 	if statusCode == http.StatusTooManyRequests {
-		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
+		unifiedRejected := helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers)
+		if !modelLevelCooling && unifiedRejected {
+			err.quotaExhausted = true
 			return &claudeRateLimitError{
 				statusErr:        err,
 				credentialScoped: true,
@@ -1176,7 +1178,8 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
-		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
+		// A unified rejection is still quota exhaustion with model-level cooling.
+		err.quotaExhausted = unifiedRejected
 		return &claudeRateLimitError{
 			statusErr:        err,
 			credentialScoped: false,
