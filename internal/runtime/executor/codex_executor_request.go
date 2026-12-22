@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -339,16 +340,10 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 		plainLen >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
-			var compressedBuf bytes.Buffer
-			encoder, errNewWriter := zstd.NewWriter(&compressedBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-			if errNewWriter == nil {
-				_, errWrite := doc.WriteTo(encoder)
-				errClose := encoder.Close()
-				if errClose != nil {
-					log.Errorf("codex executor: close request encoder error: %v", errClose)
-				} else if errWrite == nil && compressedBuf.Len() < plainLen {
-					compressedBody = compressedBuf.Bytes()
-				}
+			if compressed, errCompress := compressCodexRequestBodyDoc(doc); errCompress != nil {
+				log.Errorf("codex executor: compress request body error: %v", errCompress)
+			} else if len(compressed) < plainLen {
+				compressedBody = compressed
 			}
 		}
 	}
@@ -375,6 +370,62 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 		httpReq.Header.Set("Session-Id", cacheID)
 	}
 	return httpReq, nil
+}
+
+// codexZstdRequestEncoders reuses single-slot encoders: creating one per request costs about
+// 20 MB of allocations, one shared encoder serializes concurrent requests, and a shared
+// multi-slot encoder keeps every slot's memory forever. The pool scales with concurrency and
+// lets the GC reclaim idle encoders.
+var codexZstdRequestEncoders = sync.Pool{New: func() any {
+	encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
+	if errNewWriter != nil {
+		return errNewWriter
+	}
+	return encoder
+}}
+
+// compressCodexRequestBodyDoc streams a finalized ojson.Doc into a zstd frame
+// using a pooled single-slot encoder without materializing doc.Bytes().
+func compressCodexRequestBodyDoc(doc *ojson.Doc) ([]byte, error) {
+	if doc == nil || doc.Len() == 0 {
+		return nil, nil
+	}
+	return compressCodexRequestBodyStream(func(w io.Writer) error {
+		_, errWrite := doc.WriteTo(w)
+		return errWrite
+	})
+}
+
+// compressCodexRequestBody zstd-encodes a request body with a pooled encoder.
+func compressCodexRequestBody(body []byte) ([]byte, error) {
+	return compressCodexRequestBodyStream(func(w io.Writer) error {
+		_, errWrite := w.Write(body)
+		return errWrite
+	})
+}
+
+func compressCodexRequestBodyStream(writeBody func(io.Writer) error) ([]byte, error) {
+	switch pooled := codexZstdRequestEncoders.Get().(type) {
+	case *zstd.Encoder:
+		var compressedBuf bytes.Buffer
+		pooled.Reset(&compressedBuf)
+		defer func() {
+			pooled.Reset(nil)
+			codexZstdRequestEncoders.Put(pooled)
+		}()
+		errWrite := writeBody(pooled)
+		errClose := pooled.Close()
+		if errWrite != nil {
+			return nil, errWrite
+		}
+		if errClose != nil {
+			return nil, errClose
+		}
+		return compressedBuf.Bytes(), nil
+	case error:
+		return nil, pooled
+	}
+	return nil, fmt.Errorf("codex executor: no zstd request encoder")
 }
 
 // alignCodexContentEncoding inspects a replay copy without consuming the live request body.
