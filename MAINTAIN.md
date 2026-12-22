@@ -14,6 +14,15 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 
 ## Active Patch Branches (Fixed Integration Order)
 
+### Sync to `fb3ba1e15` (2026-12-22)
+
+[Upstream Sync run 50951534265](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/50951534265) stopped at `patch/runtime-memory-bounds`. Replaying the stack identified three more patches needing upstream merges:
+
+- `patch/runtime-memory-bounds`: Preserve upstream's early request-buffer release (`b50ad772f`). Both streaming paths publish main and image usage from the same bounded output items, including image stubs.
+- `patch/openai-compat-model-discovery`: Normalize `excluded-models` alongside the per-key `account-id` trimming from [#9212](https://github.com/router-for-me/CLIProxyAPI/issues/9212).
+- `patch/client-key-provider-scope`: Apply the client's provider scope before upstream's shared-model image filtering ([#9145](https://github.com/router-for-me/CLIProxyAPI/issues/9145)).
+- `patch/usage-store`: Keep per-turn failure attribution with paired duplex terminal errors ([#9198](https://github.com/router-for-me/CLIProxyAPI/issues/9198)) and capture response headers and flagged payloads before enqueueing through upstream's drain-aware worker ([#9204](https://github.com/router-for-me/CLIProxyAPI/issues/9204)). Rebuilt the embeddings compatibility base without changing its delta.
+
 ### Sync to `88bc4f757` (2026-12-16)
 
 [Upstream Sync run 49761339501](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/49761339501) stopped at `patch/responses-ws-sse-incremental`; a local rebuild found `patch/quota-api` conflicting as well. Two patch branches needed upstream merges:
@@ -357,7 +366,7 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 36. **`tmp/patch/usage-store-exclude-embeddings`** (compatibility patch)
     - **Goal**: Make `observability.usage.exclude-embeddings` (`patch/embeddings-and-rerank`) also keep embedding requests out of the usage store (`patch/usage-store`), which the panel's `/usage` page reads; before, the switch only filtered the RESP usage queue.
     - **Scope**: `usagestore.Apply` mirrors the switch (off in Home mode, like the queue) and the store plugin drops records tagged `usage.RequestKindEmbeddings`. Rows recorded earlier stay. In-flight calls still list running embedding requests. Test: `internal/usagestore/exclude_embeddings_test.go`.
-    - **Current base**: `cccdf46a2656e3e477067496eb39228de899be7b` merges `patch/embeddings-and-rerank` (`7669a03b0`, adapted to upstream `b2e9927fc`) with `patch/usage-store` (`4f6a90d3`). The compatibility delta is unchanged.
+    - **Current base**: `2b6e6278efc47f2cef38ca70c0b877cfaa293d56` merges `patch/embeddings-and-rerank` (`7669a03b0`) with `patch/usage-store` (`f8b987dfd`, adapted to upstream `fb3ba1e15`). The compatibility delta is byte-for-byte identical to `cccdf46a2..07f682c56`.
     - **Integration**: The previous base `539f51f7` merged `patch/embeddings-and-rerank` (`7f46d2cb`) with `patch/usage-store` (`4f6a90d3`) after the `go.mod` adaptation. Before that, base `3b89f44e` merged `patch/embeddings-and-rerank` (`7f46d2cb`) with `patch/usage-store` (`90eca446`) (rebuilt on 2026-11-18 after both source patches were rebased onto upstream `7df56074` and migrated to moego `json`; the delta is byte for byte unchanged and `TestExcludeEmbeddingsSkipsEmbeddingRecords` passes; before that, rebuilt on 2026-11-15 after `patch/usage-store` was rebased onto upstream `e96d4c48`; the delta is byte for byte unchanged and `TestExcludeEmbeddingsSkipsEmbeddingRecords` passes; before that, rebuilt on 2026-11-12 after `patch/usage-store` was rebased onto upstream `9a8ca1b5`; the delta is byte for byte unchanged and `TestExcludeEmbeddingsSkipsEmbeddingRecords` passes; before that, rebuilt on 2026-11-12 after `patch/usage-store` gained a test fix, clearing the workflow's stale-base warning; the delta is byte for byte unchanged and `TestExcludeEmbeddingsSkipsEmbeddingRecords` passes; before that, rebuilt on 2026-11-04 after both source patches were rebased onto upstream `01b24f1f` and migrated to moego `ojson`; the delta is byte for byte unchanged; before that, rebased onto a fresh base on 2026-10-31 after both source patches were rebased onto upstream `dbb70621`; the delta is byte for byte unchanged and `TestExcludeEmbeddingsSkipsEmbeddingRecords` passes). Squashing it would re-add both source patches without shared ancestry, so the workflow applies `git diff <base> origin/tmp/patch/usage-store-exclude-embeddings` with `git apply --3way --index`; the base is pinned in `COMPAT_BASES`. When either source patch changes, the workflow warns: re-merge the new tips into a fresh base, rebase the compatibility commit onto it and update `COMPAT_BASES` here and in the workflow.
     - **Retire when**: Either source patch is retired, or the usage store gets its own request-kind filter.
 
@@ -426,7 +435,7 @@ Tests that fail on plain `upstream/main` are skipped in the validation step thro
 git fetch upstream main --tags
 branches=(patch/http-compression patch/responses-ws-sse-incremental patch/chatgpt-utls-pool patch/runtime-memory-bounds patch/startup-model-registration patch/claude-api-key-policy patch/management-panel-update patch/management-ua-shim patch/downstream-panel-source patch/claude-search-recovery patch/codex-oauth-resilience patch/embeddings-and-rerank patch/client-api-key-models patch/proxy-transport-reuse patch/systemone-endpoint patch/model-capabilities patch/quota-cooldown-fail-fast patch/responses-input-tokens patch/openai-compat-model-discovery patch/client-key-provider-scope patch/openai-decisions-endpoint patch/codex-app-keepalive patch/runtime-gc-tuning patch/summary-config-single-scan patch/pgo patch/quota-api patch/session-claude-identity-once patch/antigravity-replay-signature-guard patch/thinking-validate-once patch/request-body-no-copy patch/openai-compat-stream-validate-once patch/pluginhost-hooks-noalloc patch/responses-ws-previous-response-400 patch/auth-file-allowed-models patch/usage-store tmp/patch/usage-store-exclude-embeddings patch/fingerprint-detector patch/responses-ws-disconnect-close-race)
 # Compatibility patches applied as base..tip deltas; keep in sync with COMPAT_BASES.
-declare -A compat_bases=([tmp/patch/usage-store-exclude-embeddings]=cccdf46a2656e3e477067496eb39228de899be7b)
+declare -A compat_bases=([tmp/patch/usage-store-exclude-embeddings]=2b6e6278efc47f2cef38ca70c0b877cfaa293d56)
 # Name every ref: the default origin refspec may only track main.
 git fetch origin ci "${branches[@]}"
 

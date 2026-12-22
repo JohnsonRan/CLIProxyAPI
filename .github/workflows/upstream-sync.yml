@@ -58,7 +58,7 @@ env:
   # "Combination Conflicts"): <branch>=<base commit>. The base merges the
   # patch tips the compatibility patch was written against.
   COMPAT_BASES: >-
-    tmp/patch/usage-store-exclude-embeddings=cccdf46a2656e3e477067496eb39228de899be7b
+    tmp/patch/usage-store-exclude-embeddings=2b6e6278efc47f2cef38ca70c0b877cfaa293d56
 
 jobs:
   sync-main-with-squash-branches:
