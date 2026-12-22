@@ -163,7 +163,7 @@ func (h *OpenAIResponsesAPIHandler) finalizeHTTPNonStreamIncrementalResponse(c *
 	return resp
 }
 
-func (h *OpenAIResponsesAPIHandler) recordHTTPStreamIncrementalCompleted(owner string, requestJSON []byte, completedPayload []byte, selectedAuthID string) {
+func (h *OpenAIResponsesAPIHandler) recordHTTPStreamIncrementalCompleted(owner string, canonicalReq, completedPayload []byte, selectedAuthID string) {
 	if len(completedPayload) == 0 {
 		return
 	}
@@ -176,7 +176,6 @@ func (h *OpenAIResponsesAPIHandler) recordHTTPStreamIncrementalCompleted(owner s
 		outputRaw = []byte(out.Raw)
 	}
 	pendingCallIDs := extractPendingToolCallIDsFromOutput(outputRaw)
-	canonicalReq := canonicalHTTPIncrementalRequestSnapshot(requestJSON)
 	defaultResponsesHTTPStateCache.put(responseID, responsesHTTPStateEntry{
 		owner:              owner,
 		request:            canonicalReq,

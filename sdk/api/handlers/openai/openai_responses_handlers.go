@@ -1205,13 +1205,15 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 	// Resolve the owner on the handler goroutine; the completion callback may outlive c.
 	stateOwner := responsesHTTPStateOwner(c)
+	// Capture only the canonical continuation snapshot, not the original request buffer.
+	requestSnapshot := canonicalHTTPIncrementalRequestSnapshot(rawJSON)
 	framer := &responsesSSEFramer{
 		failureEvent:       failureEvent,
 		isCodexClient:      isCodexClient,
 		canComplete:        func() bool { return usage.StreamDeliverySupported(cliCtx) },
 		previousResponseID: httpIncrementalPreviousResponseIDFromContext(c),
 		onCompleted: func(completedPayload []byte) {
-			h.recordHTTPStreamIncrementalCompleted(stateOwner, rawJSON, completedPayload, selectedAuthID)
+			h.recordHTTPStreamIncrementalCompleted(stateOwner, requestSnapshot, completedPayload, selectedAuthID)
 		},
 	}
 	var initialOutput bytes.Buffer
