@@ -189,6 +189,8 @@ func TestCodexResponsesStreamRetainsImageUsageAndModelFallback(t *testing.T) {
 	ctx := coreusage.WithRequestedModelAlias(t.Context(), t.Name())
 	const events = `data: {"type":"response.created","response":{}}
 
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"image_generation_call","id":"ig1","status":"completed","size":"1536x1024"}}
+
 data: {"type":"response.completed","response":{"output":[],"usage":{"total_tokens":3},"tool_usage":{"image_gen":{"total_tokens":7}}}}
 
 `
@@ -211,6 +213,13 @@ data: {"type":"response.completed","response":{"output":[],"usage":{"total_token
 		t.Fatalf("missing original model: %s", output.String())
 	}
 	mainRecord, imageRecord := capture.await(t), capture.await(t)
+	tools := mainRecord.Detail.ToolUsageDetails
+	if tools == nil || tools.ImageGenerationCalls == nil || *tools.ImageGenerationCalls != 1 {
+		t.Fatalf("main usage did not count the streamed image: %+v", tools)
+	}
+	if got := imageRecord.Detail.ImageDetails; got == nil || got.Size != "1536x1024" {
+		t.Fatalf("missing streamed image metadata: %+v", got)
+	}
 	details := imageRecord.Detail.RequestedImageDetails
 	if mainRecord.Model != "gpt-5.4" || imageRecord.Model != "gpt-image-1.5" || imageRecord.Detail.TotalTokens != 7 || details == nil || details.Size != "1024x1024" {
 		t.Fatalf("main=%s image=%s usage=%+v details=%+v", mainRecord.Model, imageRecord.Model, imageRecord.Detail, details)
