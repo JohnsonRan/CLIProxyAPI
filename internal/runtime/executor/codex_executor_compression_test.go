@@ -565,3 +565,32 @@ func TestCompressCodexRequestBodyConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressCodexRequestBodyDocConcurrent(t *testing.T) {
+	decoder, errDecoder := zstd.NewReader(nil)
+	if errDecoder != nil {
+		t.Fatal(errDecoder)
+	}
+	defer decoder.Close()
+	errs := make(chan error, 32)
+	for i := 0; i < cap(errs); i++ {
+		go func(i int) {
+			doc := ojson.NewDoc([]byte(`{"model":"gpt-5.4","input":"` + strings.Repeat("doc request "+strconv.Itoa(i)+" ", 512) + `"}`))
+			doc.Set("prompt_cache_key", "cache-"+strconv.Itoa(i))
+			want := doc.Bytes()
+			compressed, errCompress := compressCodexRequestBodyDoc(doc)
+			if errCompress == nil {
+				var decoded []byte
+				if decoded, errCompress = decoder.DecodeAll(compressed, nil); errCompress == nil && !bytes.Equal(decoded, want) {
+					errCompress = fmt.Errorf("doc request %d: round trip mismatch", i)
+				}
+			}
+			errs <- errCompress
+		}(i)
+	}
+	for i := 0; i < cap(errs); i++ {
+		if errRoundTrip := <-errs; errRoundTrip != nil {
+			t.Fatal(errRoundTrip)
+		}
+	}
+}
