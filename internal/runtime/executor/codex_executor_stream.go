@@ -306,9 +306,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}
 		return helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, model, originalPayload, body, line, &param, claudeInputTokens)
 	}
-	outputItemsByIndex := make(map[int64][]byte)
-	var outputItemsFallback [][]byte
-	publishImageUsage := func(data []byte) {
+	outputItems := newCodexOutputItemPatchBuffer()
+	publishUsage := func(data []byte) {
+		outputItemsByIndex, outputItemsFallback := outputItems.usageItems()
+		if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
+			reporter.Publish(ctx, detail)
+		} else {
+			reporter.EnsurePublished(ctx)
+		}
 		if modelOnly == nil {
 			publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, data, outputItemsByIndex, outputItemsFallback)
 			return
@@ -396,7 +401,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				if helps.HasMeaningfulCodexOutputDelta(data) {
 					sawOutputDelta = true
 				}
-				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				if helps.IsCodexTerminalEmptyIncomplete(data, outputItems.count(), sawOutputDelta) {
 					closeBootstrapBody()
 					streamErr := newCodexEmptyIncompleteStreamError()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -414,19 +419,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				switch eventType {
 				case "response.output_item.done":
-					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
+					outputItems.collect(data)
 				case "response.completed", "response.incomplete", "response.done":
 					terminalSuccess = true
 					immediateIncomplete = eventType == "response.incomplete"
 					data = normalizeCodexWebsocketCompletion(data)
-					if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
-						reporter.Publish(ctx, detail)
-					} else {
-						reporter.EnsurePublished(ctx)
-					}
-					publishImageUsage(data)
+					publishUsage(data)
 					if !preserveNativeOutput {
-						data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
+						data = outputItems.patch(data)
 					}
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
@@ -591,7 +591,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				if helps.HasMeaningfulCodexOutputDelta(data) {
 					sawOutputDelta = true
 				}
-				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				if helps.IsCodexTerminalEmptyIncomplete(data, outputItems.count(), sawOutputDelta) {
 					streamErr := newCodexEmptyIncompleteStreamError()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
@@ -603,19 +603,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				switch eventType {
 				case "response.output_item.done":
-					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
+					outputItems.collect(data)
 				case "response.completed", "response.incomplete", "response.done":
 					terminalSuccess = true
 					isIncompleteEvent = eventType == "response.incomplete"
 					data = normalizeCodexWebsocketCompletion(data)
-					if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
-						reporter.Publish(ctx, detail)
-					} else {
-						reporter.EnsurePublished(ctx)
-					}
-					publishImageUsage(data)
+					publishUsage(data)
 					if !preserveNativeOutput {
-						data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
+						data = outputItems.patch(data)
 					}
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
