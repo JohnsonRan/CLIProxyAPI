@@ -19,6 +19,153 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
+func TestCodexWebsocketContinuationUsageEffort(t *testing.T) {
+	const high = `{"type":"configuration_update","reasoning":{"effort":"high"}},`
+	const low = `{"type":"configuration_update","reasoning":{"effort":"low"}},`
+	const formatOnly = `{"type":"configuration_update","text":{"format":{"type":"text"}}},`
+	type turnCase struct{ parent, baseline, update, want string }
+	turns := []turnCase{
+		{"", "xhigh", "", "xhigh"},
+		{"r0", "xhigh", high, "high"},
+		{"r1", "xhigh", "", "high"},
+		{"r2", "xhigh", low, "low"},
+		{"r3", "xhigh", "", "low"},
+		{"r4", "xhigh", high, "high"},
+		{"r4", "xhigh", formatOnly, "low"},
+		{"r6", "xhigh", "", "low"},
+		{"r0", "medium", "", "medium"},
+		{"r5", "xhigh", "", "high"},
+		{"", "xhigh", "", "xhigh"},
+		{"missing", "medium", "", "medium"},
+	}
+	// Revisit a branch older than the duplex settings window.
+	for range 17 {
+		turns = append(turns, turnCase{"r5", "xhigh", "", "high"})
+	}
+	turns = append(turns, turnCase{"r3", "xhigh", "", "low"})
+	for _, mode := range []string{"stream", "buffered", "duplex", "execute", "mixed"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() {
+					if errClose := conn.Close(); errClose != nil {
+						t.Error(errClose)
+					}
+				}()
+				for i, turn := range turns {
+					_, body, errRead := conn.ReadMessage()
+					if errRead != nil {
+						t.Error(errRead)
+						return
+					}
+					first := ojson.GetBytes(body, "input.0")
+					var update string
+					if first.Get("type").String() == "configuration_update" {
+						update = first.Raw + ","
+					}
+					if ojson.GetBytes(body, "reasoning.effort").String() != turn.baseline ||
+						ojson.GetBytes(body, "previous_response_id").String() != turn.parent || update != turn.update {
+						t.Errorf("r%d: unexpected upstream request: %s", i, body)
+					}
+					for _, event := range []string{"response.created", "response.completed"} {
+						frame := fmt.Sprintf(`{"type":%q,"response":{"id":"r%d","reasoning":{"effort":%q},"output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`, event, i, turn.baseline)
+						if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(frame)); errWrite != nil {
+							t.Error(errWrite)
+							return
+						}
+					}
+				}
+				_, _, _ = conn.ReadMessage()
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ctx = coreusage.WithRequestedModelAlias(core.WithDownstreamWebsocket(ctx), t.Name())
+			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 1)}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
+			input := make(chan core.WebsocketInput, 1)
+			duplex := mode == "duplex" || mode == "mixed"
+			if duplex {
+				ctx = core.WithWebsocketInput(ctx, input)
+			}
+			exec := NewCodexWebsocketsExecutor(&config.Config{Codex: config.CodexConfig{ResponseSteering: duplex, StreamBootstrapBuffering: mode == "buffered"}})
+			exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+			defer exec.CloseExecutionSession(t.Name())
+			auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "codex", Attributes: map[string]string{"base_url": server.URL, "websockets": "true"}, Metadata: map[string]any{"access_token": "test"}}
+			opts := core.Options{SourceFormat: sdktranslator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
+			var result *core.StreamResult
+			for i, turn := range turns {
+				parent := ""
+				if turn.parent != "" {
+					parent = fmt.Sprintf(`"previous_response_id":%q,`, turn.parent)
+				}
+				body := fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra",%s"reasoning":{"effort":%q},"input":[%s{"role":"user","content":"turn %d"}]}`, parent, turn.baseline, turn.update, i)
+				req := core.Request{Model: "gpt-6-astra", Payload: []byte(body)}
+				switch {
+				case mode == "execute" || (mode == "mixed" && i < 2):
+					if _, errExecute := exec.Execute(ctx, auth, req, opts); errExecute != nil {
+						t.Fatal(errExecute)
+					}
+				case duplex && result != nil:
+					input <- core.WebsocketInput{Payload: req.Payload}
+				default:
+					var err error
+					result, err = exec.ExecuteStream(ctx, auth, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if result != nil {
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+						if duplex && ojson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
+							break
+						}
+					}
+				}
+				if got := capture.await(t).ReasoningEffort; got != turn.want {
+					t.Errorf("r%d usage effort = %q, want %q", i, got, turn.want)
+				}
+			}
+			if duplex {
+				cancel()
+				for range result.Chunks {
+				}
+				return
+			}
+
+			// Force a terminal write failure after selecting the original connection.
+			testWebsocketWritePayloadHook = func(conn *websocket.Conn) {
+				if errClose := conn.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			}
+			defer func() { testWebsocketWritePayloadHook = nil }()
+			ctx = core.WithRequiredUpstreamWebsocket(ctx)
+			req := core.Request{Model: "gpt-6-astra", Payload: []byte(`{"model":"gpt-6-astra","previous_response_id":"r5","reasoning":{"effort":"xhigh"},"input":[]}`)}
+			var errWrite error
+			if mode == "execute" {
+				_, errWrite = exec.Execute(ctx, auth, req, opts)
+			} else {
+				_, errWrite = exec.ExecuteStream(ctx, auth, req, opts)
+			}
+			if errWrite == nil {
+				t.Fatal("expected a write error")
+			}
+			if record := capture.await(t); !record.Failed || record.ReasoningEffort != "high" {
+				t.Errorf("write failure: failed=%t effort=%q, want true, high", record.Failed, record.ReasoningEffort)
+			}
+		})
+	}
+}
+
 // The upstream deliberately cannot finish the initial response until it reads
 // steering. A serial request/response proxy deadlocks this test.
 func TestCodexDuplexSteeringLifecycle(t *testing.T) {
@@ -653,5 +800,133 @@ func TestCodexDuplexNativeAliasContinuationUsesRealModel(t *testing.T) {
 		} else if turn == 1 {
 			input <- core.WebsocketInput{Payload: []byte(`{"type":"response.create","previous_response_id":"r1","input":"follow up again"}`)}
 		}
+	}
+}
+
+type duplexPayloadCapturePlugin struct {
+	payloads chan []byte
+}
+
+func (p *duplexPayloadCapturePlugin) HandleUsage(ctx context.Context, _ coreusage.Record) {
+	select {
+	case p.payloads <- coreusage.RequestPayloadFromContext(ctx):
+	default:
+	}
+}
+
+func TestCodexDuplexMultipleCreatesAttachesOwnRequestPayloadToUsage(t *testing.T) {
+	coreusage.SetRequestPayloadCapture(true)
+	defer coreusage.SetRequestPayloadCapture(false)
+
+	capture := &duplexPayloadCapturePlugin{payloads: make(chan []byte, 4)}
+	pluginName := t.Name() + "-plugin"
+	coreusage.RegisterNamedPlugin(pluginName, capture)
+	t.Cleanup(func() {
+		coreusage.RegisterNamedPlugin(pluginName, noopClaudeUsagePlugin{})
+	})
+
+	serverDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(serverDone)
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+		// 1. Read first create
+		_, _, err = conn.ReadMessage()
+		if err != nil {
+			t.Errorf("read first create: %v", err)
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-1","output":[]}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(codexTrustedAccessMetadataEvent))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":1,"output_tokens":1}}}`))
+
+		// 2. Read second create
+		_, _, err = conn.ReadMessage()
+		if err != nil {
+			t.Errorf("read second create: %v", err)
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-2","output":[]}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(codexTrustedAccessMetadataEvent))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-2","usage":{"input_tokens":2,"output_tokens":2}}}`))
+
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	input := make(chan core.WebsocketInput, 4)
+	ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{Codex: config.CodexConfig{ResponseSteering: true}})
+	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+	auth := &cliproxyauth.Auth{ID: "payload-test-auth", Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL, "websockets": "true"}}
+	firstPayload := []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"first prompt"}]}`)
+	req := core.Request{
+		Model:   "gpt-6-astra",
+		Payload: firstPayload,
+	}
+	opts := core.Options{
+		SourceFormat:    sdktranslator.FromString("codex"),
+		OriginalRequest: firstPayload,
+		Metadata:        map[string]any{core.ExecutionSessionMetadataKey: "payload-test"},
+	}
+
+	result, err := exec.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secondPayload := []byte(`{"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"second prompt"}]}`)
+
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		eventType := ojson.GetBytes(chunk.Payload, "type").String()
+		eventID := ojson.GetBytes(chunk.Payload, "response.id").String()
+		if eventType == "response.completed" && eventID == "resp-1" {
+			input <- core.WebsocketInput{Payload: secondPayload}
+		}
+		if eventType == "response.completed" && eventID == "resp-2" {
+			cancel()
+			break
+		}
+	}
+
+	var p1, p2 []byte
+	select {
+	case p1 = <-capture.payloads:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first create usage payload")
+	}
+	select {
+	case p2 = <-capture.payloads:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second create usage payload")
+	}
+
+	if !bytes.Contains(p1, []byte("first prompt")) {
+		t.Fatalf("first payload must contain 'first prompt', got %q", p1)
+	}
+	if !bytes.Contains(p2, []byte("second prompt")) {
+		t.Fatalf("second payload must contain 'second prompt', got %q", p2)
+	}
+	if bytes.Contains(p2, []byte("first prompt")) {
+		t.Fatalf("second payload must not contain 'first prompt', got %q", p2)
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not finish")
 	}
 }

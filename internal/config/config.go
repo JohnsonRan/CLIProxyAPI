@@ -96,6 +96,10 @@ type Config struct {
 	// UsageStatisticsEnabled toggles in-memory usage aggregation; when false, usage data is discarded.
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 
+	// UsageStore persists usage records to a local SQLite database for the management panel.
+	// It is independent of UsageStatisticsEnabled and the usage queue.
+	UsageStore UsageStoreConfig `yaml:"usage-store" json:"usage-store"`
+
 	// RedisUsageQueueRetentionSeconds controls how long usage queue items are retained
 	// in memory for Management API consumers.
 	// Default: 60. Max: 3600.
@@ -161,6 +165,9 @@ type Config struct {
 	// Devin configures provider-wide Devin request behavior.
 	Devin DevinConfig `yaml:"devin" json:"devin"`
 
+	// GoogleUltra configures provider-wide Google AI Ultra OAuth credentials and client attribution.
+	GoogleUltra GoogleUltraConfig `yaml:"google-ultra" json:"google-ultra"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
@@ -179,11 +186,15 @@ type Config struct {
 	// XAI configures provider-wide xAI request behavior.
 	XAI XAIConfig `yaml:"xai" json:"xai"`
 
+	// Meta configures provider-wide Meta (Muse Code) request behavior.
+	Meta MetaConfig `yaml:"meta" json:"meta"`
+
 	// Codex configures provider-wide Codex request behavior.
 	Codex CodexConfig `yaml:"codex" json:"codex"`
 
-	// CodexHeaderDefaults configures fallback headers for Codex OAuth model requests.
-	// These are used only when the client does not send its own headers.
+	// CodexHeaderDefaults configures header values for Codex OAuth model requests.
+	// UserAgent overrides the built-in cloaking User-Agent while cloaking is enabled and takes
+	// precedence over client headers when disabled; BetaFeatures is a websocket fallback.
 	CodexHeaderDefaults CodexHeaderDefaults `yaml:"codex-header-defaults" json:"codex-header-defaults"`
 
 	// Claude configures provider-wide Claude request behavior.

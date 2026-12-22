@@ -9,6 +9,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagestore/inflight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -42,6 +44,7 @@ type UsageReporter struct {
 	alias                string
 	authID               string
 	authIndex            string
+	accountID            string
 	authMu               sync.RWMutex
 	accessTokenHash      string
 	requestScopedCfg     *internalconfig.Config
@@ -54,6 +57,7 @@ type UsageReporter struct {
 	parentSessionID      string
 	source               string
 	reasoning            string
+	reasoningUpdated     bool
 	serviceTier          string
 	effectiveServiceTier string
 	generate             bool
@@ -74,6 +78,9 @@ type UsageReporter struct {
 	// responseModelFinal marks that a terminal event already reported the served
 	// model, so later frames skip parsing entirely.
 	responseModelFinal atomic.Bool
+
+	// upstreamRisk holds the first safety action the upstream response announced (see response_risk.go).
+	upstreamRisk atomic.Pointer[ResponseRisk]
 
 	upstreamModelMu sync.RWMutex
 	// upstreamModel holds the canonical upstream model expected to be served when
@@ -160,9 +167,11 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	if auth != nil {
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
+		reporter.accountID = auth.ConfiguredAccountID()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
+	inflight.Attach(ctx, inflight.Upstream{Provider: provider, Model: model, AuthIndex: reporter.authIndex, APIKey: apiKey, Stream: reporter.stream})
 	return reporter
 }
 
@@ -295,7 +304,18 @@ func (r *UsageReporter) accessTokenFingerprint() string {
 // ObserveResponseModel stores the model reported by an upstream response or event and
 // ignores payloads without one; the substitution warning is emitted at publish time.
 func (r *UsageReporter) ObserveResponseModel(payload []byte) {
-	if r == nil || r.responseModelFinal.Load() {
+	if r == nil {
+		return
+	}
+	// Risk signals are read on every observed frame up to publication (the Codex CLI stops
+	// reading on response.completed, so upstream metadata precedes completion); frames after the
+	// record is published are not reflected.
+	if r.upstreamRisk.Load() == nil {
+		if risk := extractResponseRisk(payload, r.provider); risk.Kind != "" {
+			r.upstreamRisk.CompareAndSwap(nil, &risk)
+		}
+	}
+	if r.responseModelFinal.Load() {
 		return
 	}
 	provider := ""
@@ -446,6 +466,23 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
+}
+
 // SetTranslatedReasoningEffort is retained for existing executor call sites.
 // It captures all post-translation request metadata used by usage records.
 func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format string) {
@@ -506,6 +543,9 @@ func (r *UsageReporter) ObserveResponse(resp *http.Response) {
 		mark: func() {
 			r.MarkFirstResponseByte()
 		},
+		markAt: func(at time.Time) {
+			r.markFirstResponseByteAt(at)
+		},
 	}
 }
 
@@ -518,6 +558,9 @@ func (r *UsageReporter) ObserveResponsePacketOnly(resp *http.Response) {
 		ReadCloser: resp.Body,
 		mark: func() {
 			r.RecordFirstPacket()
+		},
+		markAt: func(at time.Time) {
+			r.recordFirstPacketAt(at)
 		},
 	}
 }
@@ -598,8 +641,15 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 }
 
 func (r *UsageReporter) MarkFirstResponseByte() {
+	r.markFirstResponseByteAt(time.Now())
+}
+
+func (r *UsageReporter) markFirstResponseByteAt(at time.Time) {
 	if r == nil {
 		return
+	}
+	if at.IsZero() {
+		at = time.Now()
 	}
 	r.ttftMu.Lock()
 	if r.ttftSet {
@@ -612,7 +662,27 @@ func (r *UsageReporter) MarkFirstResponseByte() {
 	if start.IsZero() {
 		return
 	}
-	r.setTTFT(time.Since(start))
+	r.setTTFT(at.Sub(start))
+}
+
+func (r *UsageReporter) recordFirstPacketAt(at time.Time) {
+	if r == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	r.ttftMu.Lock()
+	defer r.ttftMu.Unlock()
+	if r.ttftSet || r.firstPacketSet || r.ttftStart.IsZero() {
+		return
+	}
+	d := at.Sub(r.ttftStart)
+	if d < 0 {
+		d = 0
+	}
+	r.firstPacketDuration = d
+	r.firstPacketSet = true
 }
 
 func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.Detail) (usage.Record, bool) {
@@ -767,8 +837,14 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	// Additional-model records describe a side model (image generation tool usage) that
 	// the upstream response model never refers to, so they must stay empty.
 	responseModel := ""
+	upstreamModel := ""
+	var upstreamRisk ResponseRisk
 	if model == r.model {
 		responseModel = r.ResponseModel()
+		upstreamModel = r.UpstreamModel()
+		if risk := r.upstreamRisk.Load(); risk != nil {
+			upstreamRisk = *risk
+		}
 	}
 	return usage.Record{
 		RequestID:            r.requestID,
@@ -788,6 +864,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ParentSessionID:      r.parentSessionID,
 		AuthID:               r.authID,
 		AuthIndex:            r.authIndex,
+		AccountID:            r.accountID,
 		AccessTokenSHA256:    r.accessTokenFingerprint(),
 		AuthType:             r.authType,
 		ReasoningEffort:      r.reasoning,
@@ -795,6 +872,9 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		EffectiveServiceTier: r.effectiveServiceTier,
 		ResponseServiceTier:  strings.TrimSpace(detail.ResponseServiceTier),
 		ResponseModel:        responseModel,
+		UpstreamModel:        upstreamModel,
+		UpstreamRisk:         upstreamRisk.Kind,
+		UpstreamRiskReason:   upstreamRisk.Reason,
 		Generate:             usage.GenerateFlag(r.generate),
 		Stream:               r.stream,
 		RequestedAt:          r.requestedAt,
@@ -807,17 +887,13 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
-	return failFromErrorsWithRules(r.requestScopedErrorRules(), errs...)
-}
-
-func failFromErrors(errs ...error) usage.Failure {
-	return failFromErrorsWithRules(nil, errs...)
-}
-
-func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs ...error) usage.Failure {
+	rules := r.requestScopedErrorRules()
 	for _, err := range errs {
 		if err == nil {
 			continue
+		}
+		if r != nil && r.homeSelection != nil {
+			return cliproxyauth.UsageFailureFromError(r.provider, err, rules)
 		}
 		body := strings.TrimSpace(err.Error())
 		type responseBodyProvider interface {
@@ -836,11 +912,7 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
 		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
-			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {
-				fail.Code = usage.FailureRequestScopedCode
-			} else if action == cliproxyauth.RequestScopedActionStopAndCooldown || action == cliproxyauth.RequestScopedActionContinueAndCooldown {
-				fail.Code = usage.FailureForceCooldownCode
-			}
+			fail.Code = cliproxyauth.RequestScopedActionCode(action)
 		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
 			fail.Code = usage.FailureRequestScopedCode
 		}
@@ -920,8 +992,22 @@ func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 type usageTTFTReadCloser struct {
 	io.ReadCloser
-	once sync.Once
-	mark func()
+	once   sync.Once
+	mark   func()
+	markAt func(time.Time)
+}
+
+func (r *usageTTFTReadCloser) commitAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.once.Do(func() {
+		if r.markAt != nil {
+			r.markAt(at)
+		} else if r.mark != nil {
+			r.mark()
+		}
+	})
 }
 
 func (r *usageTTFTReadCloser) Read(p []byte) (int, error) {
@@ -987,8 +1073,115 @@ func AccessProviderFromContext(ctx context.Context) string {
 	return ""
 }
 
+func isFileBackedAPIKeyUsageAuth(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindAPIKey || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+		return false
+	}
+	if strings.TrimSpace(auth.FileName) != "" {
+		return true
+	}
+	if auth.Attributes != nil {
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeSourceBackend]), cliproxyauth.AuthSourceFile) {
+			return true
+		}
+		if strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsageSecretKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "api_key", "apikey", "access_token", "accesstoken", "token",
+		"session_token", "sessiontoken", "refresh_token", "refreshtoken",
+		"id_token", "idtoken", "dca_token", "dcatoken", "cookie", "secret", "password":
+		return true
+	default:
+		return strings.HasSuffix(lower, "_token") || strings.HasSuffix(lower, "_key") || strings.HasSuffix(lower, "_secret")
+	}
+}
+
+func containsSecretInMap(candidate string, m map[string]any, depth int) bool {
+	if depth > 4 || len(m) == 0 {
+		return false
+	}
+	for k, v := range m {
+		switch typed := v.(type) {
+		case string:
+			if isUsageSecretKey(k) {
+				if secret := strings.TrimSpace(typed); secret != "" && strings.Contains(candidate, secret) {
+					return true
+				}
+			}
+		case map[string]any:
+			if containsSecretInMap(candidate, typed, depth+1) {
+				return true
+			}
+		case map[string]string:
+			for subK, subV := range typed {
+				if isUsageSecretKey(subK) {
+					if secret := strings.TrimSpace(subV); secret != "" && strings.Contains(candidate, secret) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsFileAPIKeySecret(candidate string, auth *cliproxyauth.Auth) bool {
+	if candidate == "" || auth == nil {
+		return false
+	}
+	for k, v := range auth.Attributes {
+		if isUsageSecretKey(k) {
+			if secret := strings.TrimSpace(v); secret != "" && strings.Contains(candidate, secret) {
+				return true
+			}
+		}
+	}
+	return containsSecretInMap(candidate, auth.Metadata, 0)
+}
+
+func safeFileAPIKeyUsageSource(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	var candidates []string
+	if auth.Metadata != nil {
+		if email, ok := auth.Metadata["email"].(string); ok {
+			candidates = append(candidates, email)
+		}
+	}
+	candidates = append(candidates, auth.FileName)
+	if auth.Attributes != nil {
+		if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+			candidates = append(candidates, filepath.Base(path))
+		}
+	}
+	candidates = append(candidates, auth.ID, auth.Index, auth.Label)
+	for _, candidate := range candidates {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" && !containsFileAPIKeySecret(trimmed, auth) {
+			return trimmed
+		}
+	}
+	if provider := strings.TrimSpace(auth.Provider); provider != "" {
+		return provider + ":apikey"
+	}
+	return "file:apikey"
+}
+
 func resolveUsageSource(auth *cliproxyauth.Auth, ctxAPIKey string) string {
 	if auth != nil {
+		if isFileBackedAPIKeyUsageAuth(auth) {
+			return safeFileAPIKeyUsageSource(auth)
+		}
+		if accountID := auth.ConfiguredAccountID(); accountID != "" {
+			return accountID
+		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "vertex") {
 			if auth.Metadata != nil {
@@ -2515,10 +2708,10 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		ImageSize:      pick("image_size", "imageSize", "image_config.image_size", "image_config.imageSize", "generationConfig.imageConfig.imageSize", "generation_config.image_config.image_size", "request.generationConfig.imageConfig.imageSize", "request.generation_config.image_config.image_size", "parameters.sampleImageSize"),
 		AspectRatio:    pick("aspect_ratio", "aspectRatio", "image_config.aspect_ratio", "image_config.aspectRatio", "generationConfig.imageConfig.aspectRatio", "generation_config.image_config.aspect_ratio", "request.generationConfig.imageConfig.aspectRatio", "request.generation_config.image_config.aspect_ratio", "parameters.aspectRatio"),
 		Quality:        pick("quality"),
-		Background:     pick("background"),
-		OutputFormat:   pick("output_format"),
+		Background:     pick("background", "image_config.background", "generationConfig.imageConfig.background", "generation_config.image_config.background", "request.generationConfig.imageConfig.background", "request.generation_config.image_config.background"),
+		OutputFormat:   pick("output_format", "image_config.output_format"),
 		ResponseFormat: pick("response_format"),
-		MimeType:       pick("mime_type", "mimeType", "parameters.outputOptions.mimeType"),
+		MimeType:       pick("mime_type", "mimeType", "image_config.output_mime_type", "image_config.image_output_options.mime_type", "generationConfig.imageConfig.imageOutputOptions.mimeType", "generation_config.image_config.image_output_options.mime_type", "request.generationConfig.imageConfig.imageOutputOptions.mimeType", "request.generation_config.image_config.image_output_options.mime_type", "parameters.outputOptions.mimeType"),
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {

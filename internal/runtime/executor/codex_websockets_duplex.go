@@ -40,7 +40,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead,
 	input <-chan cliproxyexecutor.WebsocketInput, initial *codexWebsocketPrepared,
-	initialReporter *helps.UsageReporter, headers http.Header, unlock func(),
+	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancel := context.WithCancel(ctx)
 	// Duplex successors bypass dispatch, including automatic steering responses.
@@ -751,7 +751,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 					}
-					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts))
+					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())
@@ -855,6 +855,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		var outputFallback [][]byte
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
 		terminalBusinessRejection := false
+		currentUsageContext := func(prepared *codexWebsocketPrepared) context.Context {
+			if prepared != nil {
+				return coreusage.WithRequestPayload(ctx, prepared.originalPayload)
+			}
+			return coreusage.WithRequestPayload(ctx, nil)
+		}
 		for {
 			kind, payload, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
 			if errRead != nil {
@@ -931,7 +937,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							connectionErr = turnErr
 						}
 					}
-					reporter.PublishFailure(ctx, connectionErr)
+					reporter.PublishFailure(currentUsageContext(current), connectionErr)
 					send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 				}
 				return
@@ -963,7 +969,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if settings == nil {
 						metadataMu.Unlock()
 						connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("automatic successor has no retained parent settings")}
-						reporter.PublishFailure(ctx, connectionErr)
+						reporter.PublishFailure(currentUsageContext(nil), connectionErr)
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 						return
 					}
@@ -982,7 +988,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					currentSessionReceipt = pending[0].sessionReceipt
 					currentSessionReceipt.Observe(payload)
 				}
-				automaticActive = !firstResponse && len(pending) == 0
+				automatic := !firstResponse && len(pending) == 0
+				automaticActive = automatic
 				if len(pending) > 0 {
 					current, pending = pending[0], pending[1:]
 				}
@@ -1005,15 +1012,19 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				snapshot.clientBody = snapshotDoc.Bytes()
 				storeResponseSettingsLocked(responseID, &snapshot)
-				wasFirstResponse := firstResponse
 				firstResponse = false
 				responseActive = true
 				releaseSteeringSettings(parent)
 				metadataMu.Unlock()
 				wakeWriter()
-				if !wasFirstResponse {
+				if !establishing {
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
+					reporter.SetCodexWebsocketMetadata(current.clientBody)
+					if automatic {
+						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
+					} else {
+						effortUpdate = sess.inheritEffort(reporter, current.clientBody)
+					}
 					reporter.StartResponseTTFT()
 				}
 				outputItems = make(map[int64][]byte)
@@ -1077,8 +1088,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
-					reporter.PublishFailure(ctx, credentialErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+					reporter.PublishFailure(currentUsageContext(current), credentialErr)
+					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
 					return
@@ -1099,7 +1110,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
+					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 					terminalDeliveryPending = true
 				} else if !ambiguous {
 					responseActive = false
@@ -1113,7 +1125,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// either request. Preserve the event and fail the socket without
 					// guessing a scope, replaying input, or cooling the credential.
 					connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("cannot associate websocket failure with a response or pending create")}
-					reporter.PublishFailure(ctx, connectionErr)
+					reporter.PublishFailure(currentUsageContext(nil), connectionErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 					}
@@ -1135,7 +1147,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			if replayErr != nil {
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", replayErr)
-				eventReporter.PublishFailure(ctx, replayErr)
+				eventReporter.PublishFailure(currentUsageContext(eventPrepared), replayErr)
 				send(cliproxyexecutor.StreamChunk{Err: replayErr})
 				return
 			}
@@ -1143,7 +1155,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				var status interface{ StatusCode() int }
 				terminalBusinessRejection = errors.As(terminalErr, &status) && status.StatusCode() == http.StatusBadRequest
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", terminalErr)
-				eventReporter.PublishFailure(ctx, terminalErr)
+				eventReporter.PublishFailure(currentUsageContext(eventPrepared), terminalErr)
 				if isInitialResponse {
 					send(cliproxyexecutor.StreamChunk{Err: terminalErr})
 					return
@@ -1180,6 +1192,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automaticActive = false
 				terminalDeliveryPending = true
 				metadataMu.Unlock()
+				sess.rememberEffort(payload, effortUpdate)
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if !current.preserveNativeOutput {
 					payload = patchCodexCompletedOutput(payload, outputItems, outputFallback)
@@ -1187,12 +1200,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if eventType != "response.incomplete" {
 					cacheCodexReasoningReplayFromCompleted(current.replayScope, payload)
 				}
+				publishCtx := currentUsageContext(current)
 				if detail, ok := helps.ParseCodexUsageWithOutputItems(payload, outputItems, outputFallback); ok {
-					reporter.Publish(ctx, detail)
+					reporter.Publish(publishCtx, detail)
 				} else {
-					reporter.EnsurePublished(ctx)
+					reporter.EnsurePublished(publishCtx)
 				}
-				publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
+				publishCodexImageToolUsageWithOutputItems(publishCtx, reporter, current.clientBody, payload, outputItems, outputFallback)
 				if e.duplexStateObserver != nil {
 					e.duplexStateObserver("terminal_pending", false)
 				}
