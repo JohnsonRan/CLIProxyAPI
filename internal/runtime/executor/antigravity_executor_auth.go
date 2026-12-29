@@ -432,7 +432,10 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	if auth == nil {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
-	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support AICode OAuth exchange", credentialScoped: true}
+	}
+	if cliproxyauth.AntigravityAICodeScope(auth.Metadata) == cliproxyauth.AICodeScopeDenied {
 		return "", statusErr{
 			code:               http.StatusForbidden,
 			msg:                errAICodeScopeMissing.Error(),
@@ -666,7 +669,11 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	if len(flagSets) > 0 {
 		flags = flagSets[0]
 	}
-	form := sdkauth.AntigravityAICodeGrantForm(refreshToken)
+	var authMetadata map[string]any
+	if auth != nil {
+		authMetadata = auth.Metadata
+	}
+	form := sdkauth.AntigravityAICodeGrantFormForMetadata(refreshToken, authMetadata)
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, antigravity.TokenEndpoint, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -836,7 +843,10 @@ func antigravityRequestPolicy(cfgs []*config.Config) cliproxyauth.RefreshPolicy 
 }
 
 func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
-	return auth != nil && !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
+	if auth == nil || auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return false
+	}
+	return !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -921,6 +931,13 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 		return "", nil, false, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
 	if !antigravityNeedsAccessTokenRefresh(auth, e.cfg) {
+		if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+			accessToken := cliproxyauth.AntigravityAccessToken(auth)
+			if accessToken == "" {
+				return "", nil, false, statusErr{code: http.StatusUnauthorized, msg: "missing access token", credentialScoped: true}
+			}
+			return accessToken, nil, false, nil
+		}
 		accessToken := metaStringValue(auth.Metadata, "access_token")
 		if discoverProject {
 			e.maybeRefreshAntigravityCreditsHint(ctx, auth, accessToken)
@@ -1070,7 +1087,7 @@ func isAntigravity401UnsafeUnclassified(contentType string, body []byte, truncat
 }
 
 func (e *AntigravityExecutor) shouldAttemptAntigravity401RefreshRetry(ctx context.Context, auth *cliproxyauth.Auth, contentType string, body []byte, truncated bool) bool {
-	if auth == nil || (ctx != nil && ctx.Err() != nil) {
+	if auth == nil || auth.AuthKind() == cliproxyauth.AuthKindAPIKey || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 	if isAntigravity401UnsafeUnclassified(contentType, body, truncated) {
@@ -1139,6 +1156,9 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 	cliproxyauth.LockAntigravityRequestCredential(ctx)
 	if auth == nil {
 		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
+	}
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support token refresh", credentialScoped: true}
 	}
 	rejectedToken = strings.TrimSpace(rejectedToken)
 	if usingAICode {
@@ -1215,6 +1235,12 @@ func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyau
 
 func antigravityRefreshSingleFlightKey(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, refreshToken string) string {
 	baseKey := "refresh:" + sha256HexTokenFingerprint(refreshToken)
+	if auth != nil && antigravity.IsUnifiedOAuthMetadata(auth.Metadata) {
+		baseKey += "|client:unified"
+		if scope := antigravity.UnifiedRefreshScopeForMetadata(auth.Metadata); scope != "" {
+			baseKey += "|scope:" + sha256HexTokenFingerprint(scope)
+		}
+	}
 	if auth != nil && auth.RegistrationEpoch != 0 {
 		baseKey += fmt.Sprintf("|epoch:%d", auth.RegistrationEpoch)
 	}
@@ -1352,7 +1378,11 @@ func verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSH
 func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*antigravityTokenRefreshData, error) {
 	client, cleanup := newAntigravityOAuthHTTPClient(ctx, e.cfg, auth, 0)
 	defer cleanup()
-	grant, err := sdkauth.ExchangeAntigravityGrant(ctx, helps.WithAntigravityHTTPClientTrace(client, auth, "oauth_refresh"), refreshToken, antigravityNow)
+	var authMetadata map[string]any
+	if auth != nil {
+		authMetadata = auth.Metadata
+	}
+	grant, err := sdkauth.ExchangeAntigravityGrantForMetadata(ctx, helps.WithAntigravityHTTPClientTrace(client, auth, "oauth_refresh"), refreshToken, authMetadata, antigravityNow)
 	var upstream *sdkauth.AntigravityGrantError
 	if errors.As(err, &upstream) {
 		return nil, newAntigravityOAuthStatusErr(upstream.Status, upstream.Header, upstream.Body, upstream.Error())
@@ -1545,7 +1575,11 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
+	authSvc := antigravity.NewAntigravityAuth(e.cfg, tracedClient)
+	if auth != nil {
+		authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
+	projectID, paidTierID, errFetch := authSvc.FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch

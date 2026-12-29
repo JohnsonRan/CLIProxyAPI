@@ -76,6 +76,8 @@ func (s *Server) setupRoutes() {
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
 		v1.POST("/decisions", openaiHandlers.Decisions)
+		v1.POST("/files", openaiResponsesHandlers.UploadVideo)
+		v1.DELETE("/files/:file_id", openaiResponsesHandlers.DeleteVideo)
 		v1.POST("/chat/completions", openaiHandlers.ChatCompletions)
 		v1.POST("/completions", openaiHandlers.Completions)
 		v1.POST("/images/generations", openaiHandlers.ImagesGenerations)
@@ -316,6 +318,9 @@ func (s *Server) codexAlphaSearchSelectionModel(ctx context.Context, c *gin.Cont
 	if requestPath != "" {
 		metadata[coreexecutor.RequestPathMetadataKey] = requestPath
 	}
+	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
+		metadata[coreexecutor.CallerScopeMetadataKey] = callerScope
+	}
 	resp, handled := host.RouteModel(ctx, pluginapi.ModelRouteRequest{
 		SourceFormat:   codexAlphaSearchSourceFormat,
 		RequestedModel: model,
@@ -425,8 +430,14 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
 	}
+	var selectionMetadata map[string]any
+	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
+		selectionMetadata = map[string]any{
+			coreexecutor.CallerScopeMetadataKey: callerScope,
+		}
+	}
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, nil)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionMetadata)
 	selectionModel, errRoute := s.codexAlphaSearchSelectionModel(ctx, c, body, strings.TrimSpace(routing.Model))
 	if errRoute != nil {
 		log.WithError(errRoute).Warn("codex alpha search: model router returned an unsupported target")
@@ -443,7 +454,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": fmt.Sprintf("model %q is not allowed for this API key", accessModel)})
 		return
 	}
-	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
+	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMetadata}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {
@@ -803,12 +814,13 @@ func (s *Server) handleHomeCodexClientModels(c *gin.Context, clientVersion strin
 	}
 	optimizeMultiAgentV2 := cfg != nil && cfg.Client.Codex.OptimizeMultiAgentV2
 	var payload map[string]any
+	homeGrammarProviders := homeGrammarToolProvidersForModel(entries)
 	if responsesclaude.ClientToolSearchEnabled() {
-		payload = codexmodels.BuildResponseForClientWithSearchToolRoutes(models, nil, homeProvidersForModel(entries), webSearchCapabilityForModel, applyPatchCapabilityForModel, homeToolSearchCapabilityForModel(entries), optimizeMultiAgentV2, clientVersion)
+		payload = codexmodels.BuildResponseForClientWithRouteCapabilities(models, nil, homeProvidersForModel(entries), homeGrammarProviders, webSearchCapabilityForModel, applyPatchCapabilityForModel, homeToolSearchCapabilityForModel(entries), optimizeMultiAgentV2, clientVersion)
 	} else {
 		// upstream.claude.tool-search off keeps the catalog that predates
 		// tool_search, which never consulted Home routes for search support.
-		payload = codexmodels.BuildResponseForClientWithToolCapabilities(models, nil, webSearchCapabilityForModel, applyPatchCapabilityForModel, nil, optimizeMultiAgentV2, clientVersion)
+		payload = codexmodels.BuildResponseForClientWithRouteCapabilities(models, nil, nil, homeGrammarProviders, webSearchCapabilityForModel, applyPatchCapabilityForModel, nil, optimizeMultiAgentV2, clientVersion)
 	}
 	if len(decisions) != 0 && home.Current().SupportsDecisions() {
 		s.handlers.ApplyDecisionsModelCapabilities(c, payload, decisions)
@@ -828,6 +840,100 @@ func homeApplyPatchCapabilityForModel(entries []homeModelEntry, manager *auth.Ma
 	return func(id string) bool {
 		return manager.SupportsApplyPatchForProviders(providersForModel(id))
 	}
+}
+
+// homeGrammarToolProvidersForModel returns Home's routing providers for an
+// exact public model ID while vetoing any entry that has a non-text route
+// (non-text model type, input/output modalities excluding text, or a non-text
+// upstream target model).
+func homeGrammarToolProvidersForModel(entries []homeModelEntry) codexmodels.ProvidersForModelFunc {
+	baseProviders := homeProvidersForModel(entries)
+	vetoed := make(map[string]bool)
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.id)
+		if id == "" || vetoed[id] {
+			continue
+		}
+		if homeEntryVetoesNativeGrammarTools(entry) {
+			vetoed[id] = true
+		}
+	}
+	return func(id string) []string {
+		trimmed := strings.TrimSpace(id)
+		if vetoed[trimmed] {
+			return []string{""}
+		}
+		return baseProviders(trimmed)
+	}
+}
+
+func homeEntryVetoesNativeGrammarTools(entry homeModelEntry) bool {
+	if isHomeNonTextModelType(entry.modelType) {
+		return true
+	}
+	if len(entry.routes) == 0 {
+		if len(entry.supportedInputModalities) > 0 && !homeModalitiesContainText(entry.supportedInputModalities) {
+			return true
+		}
+		if len(entry.supportedOutputModalities) > 0 && !homeModalitiesContainText(entry.supportedOutputModalities) {
+			return true
+		}
+		if entry.metadataModelID != "" && homeModelTargetIsNonText(entry.metadataModelID) {
+			return true
+		}
+		return false
+	}
+	for _, route := range entry.routes {
+		if isHomeNonTextModelType(route.modelType) {
+			return true
+		}
+		if route.hasInputModalities && !homeModalitiesContainText(route.supportedInputModalities) {
+			return true
+		}
+		if route.hasOutputModalities && !homeModalitiesContainText(route.supportedOutputModalities) {
+			return true
+		}
+		if route.metadataModelID != "" && homeModelTargetIsNonText(route.metadataModelID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHomeNonTextModelType(modelType string) bool {
+	switch strings.ToLower(strings.TrimSpace(modelType)) {
+	case registry.OpenAIImageModelType, "image", "video", "audio", "speech", "tts", "embedding":
+		return true
+	default:
+		return false
+	}
+}
+
+func homeModalitiesContainText(modalities []string) bool {
+	for _, modality := range modalities {
+		if strings.EqualFold(strings.TrimSpace(modality), "text") {
+			return true
+		}
+	}
+	return false
+}
+
+func homeModelTargetIsNonText(targetID string) bool {
+	if codexmodels.IsNonTextModelID(targetID) {
+		return true
+	}
+	if staticInfo := registry.LookupStaticModelInfoByChannel(targetID, "codex"); staticInfo != nil {
+		if isHomeNonTextModelType(staticInfo.Type) {
+			return true
+		}
+		if len(staticInfo.SupportedInputModalities) > 0 && !homeModalitiesContainText(staticInfo.SupportedInputModalities) {
+			return true
+		}
+		if len(staticInfo.SupportedOutputModalities) > 0 && !homeModalitiesContainText(staticInfo.SupportedOutputModalities) {
+			return true
+		}
+	}
+	return false
 }
 
 // homeProvidersForModel returns Home's routing providers for an exact public
