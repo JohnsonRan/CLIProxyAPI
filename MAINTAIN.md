@@ -14,6 +14,19 @@ The integration order lives in `PATCH_BRANCHES` in `.github/workflows/upstream-s
 
 ## Active Patch Branches (Fixed Integration Order)
 
+### Sync to `d7cf8b619` (2026-12-29)
+
+[Upstream Sync run 52437607822](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/52437607822) stopped on the `ci` overlay after upstream `c3f69e849` recorded the reviewed session hasher scratch write in `internal/util/nocopy_invariant_test.go`. Replaying the full stack against `d7cf8b619` identified six patch branch conflicts and one build break in `patch/quota-cooldown-fail-fast`:
+
+- `ci`: Drop the temporary downstream `sdk/cliproxy/session/identity.go` entry from `internal/util/nocopy_invariant_test.go` now that upstream `c3f69e849` records it. Refresh `COMPAT_BASES` and add `./sdk/cliproxy/modelcatalog/publication/...` to integrated validation.
+- `patch/http-compression`: Decode Antigravity reconnect response bodies right after upstream updates `currentHTTPStatus` and `currentPhase` for pre-first-chunk cancellation tracking.
+- `patch/responses-ws-sse-incremental`: Reuse upstream's single `payloadDoc` in `repairFrame` when setting `response.previous_response_id` on `response.completed`, then invoke `onCompleted` once with the final serialized payload so `droppedSeq` sequence shifts still apply.
+- `patch/client-api-key-models`: Pass upstream's `selectionMetadata` in `selectionOpts` alongside the per-key model restriction check in `codexAlphaSearch`.
+- `patch/quota-cooldown-fail-fast`: Propagate `quotaExhausted` (`snap.allQuotaExhausted`) in upstream's new `reconcilePoolCooldownTerminalErrorAt` call to `newModelCooldownErrorForCandidates` and when constructing reconciled `poolCooldownTerminalError` values.
+- `patch/auth-file-allowed-models`: Move allow-list filtering into `sdk/cliproxy/modelcatalog/publication` (`ApplyAllowedModels` and `AntigravityOptions.Allowed`, applied after bare Gemini family synthesis and before OAuth aliases) to match upstream's refactored publication pipeline.
+- `patch/usage-store`: Keep the background Antigravity quota probe timeout exception in `AGENTS.md` while dropping the upstream-removed CLIProxyAPIHome note. Rebuilt the `tmp/patch/usage-store-exclude-embeddings` compatibility base (`046c2f8eddad577ab13f65ad691cc284139b6ccf`) without changing its delta.
+- `patch/responses-ws-disconnect-close-race`: Keep upstream's `reconcilePoolCooldownError` adjacent to the `responsesWebsocketWrite*` constants in `sdk/api/handlers/openai/openai_responses_websocket.go`.
+
 ### Sync to `49290bdec` (2026-12-23)
 
 [Upstream Sync run 51092564710](https://github.com/JohnsonRan/CLIProxyAPI/actions/runs/51092564710) stopped at `patch/http-compression`. Replaying the full stack found no other conflicts:
@@ -443,7 +456,7 @@ Tests that fail on plain `upstream/main` are skipped in the validation step thro
 git fetch upstream main --tags
 branches=(patch/http-compression patch/responses-ws-sse-incremental patch/chatgpt-utls-pool patch/runtime-memory-bounds patch/startup-model-registration patch/claude-api-key-policy patch/management-panel-update patch/management-ua-shim patch/downstream-panel-source patch/claude-search-recovery patch/codex-oauth-resilience patch/embeddings-and-rerank patch/client-api-key-models patch/proxy-transport-reuse patch/systemone-endpoint patch/model-capabilities patch/quota-cooldown-fail-fast patch/responses-input-tokens patch/openai-compat-model-discovery patch/client-key-provider-scope patch/openai-decisions-endpoint patch/codex-app-keepalive patch/runtime-gc-tuning patch/summary-config-single-scan patch/pgo patch/quota-api patch/session-claude-identity-once patch/antigravity-replay-signature-guard patch/thinking-validate-once patch/request-body-no-copy patch/openai-compat-stream-validate-once patch/pluginhost-hooks-noalloc patch/responses-ws-previous-response-400 patch/auth-file-allowed-models patch/usage-store tmp/patch/usage-store-exclude-embeddings patch/fingerprint-detector patch/responses-ws-disconnect-close-race)
 # Compatibility patches applied as base..tip deltas; keep in sync with COMPAT_BASES.
-declare -A compat_bases=([tmp/patch/usage-store-exclude-embeddings]=2b6e6278efc47f2cef38ca70c0b877cfaa293d56)
+declare -A compat_bases=([tmp/patch/usage-store-exclude-embeddings]=046c2f8eddad577ab13f65ad691cc284139b6ccf)
 # Name every ref: the default origin refspec may only track main.
 git fetch origin ci "${branches[@]}"
 
@@ -475,7 +488,7 @@ done
 # upstream/main itself (seen 2026-10-15).
 go build -o test-output ./cmd/server && rm -f test-output
 UPSTREAM_RED='^TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure$'
-go test -skip "${UPSTREAM_RED}" ./sdk/api/handlers/... ./internal/api/middleware/... ./internal/api/handlers/management/... ./internal/translator/claude/openai/responses/... ./internal/translator/antigravity/openai/chat-completions/... ./internal/translator/common/... ./internal/config/... ./internal/watcher/diff/... ./internal/runtime/executor/helps/... ./internal/managementasset/... ./internal/thinking/... ./internal/registry/... ./internal/auth/codex/... ./sdk/proxyutil/... ./internal/client/codex/models/... ./sdk/cliproxy/auth/... ./internal/client/codex/live/... ./internal/client/musecode/... ./internal/redisqueue/... ./internal/usagestore/... ./sdk/cliproxy/usage/... ./internal/util/... ./internal/signature/... ./internal/pluginhost/...
+go test -skip "${UPSTREAM_RED}" ./sdk/api/handlers/... ./internal/api/middleware/... ./internal/api/handlers/management/... ./internal/translator/claude/openai/responses/... ./internal/translator/antigravity/openai/chat-completions/... ./internal/translator/common/... ./internal/config/... ./internal/watcher/diff/... ./internal/runtime/executor/helps/... ./internal/managementasset/... ./internal/thinking/... ./internal/registry/... ./internal/auth/codex/... ./sdk/proxyutil/... ./internal/client/codex/models/... ./sdk/cliproxy/auth/... ./sdk/cliproxy/modelcatalog/publication/... ./internal/client/codex/live/... ./internal/client/musecode/... ./internal/redisqueue/... ./internal/usagestore/... ./sdk/cliproxy/usage/... ./internal/util/... ./internal/signature/... ./internal/pluginhost/...
 go test -run "TestServiceRun_RegistersLoadedAuthModelsBeforeListening|TestModelCapabilities|TestBuildOpenAICompatibilityConfigModels|TestFetchOpenAICompatibilityModelIDs|TestMergeDiscoveredCompatModels|TestCompatModelsWithDiscovery|TestDiscoverCompatModelIDs|TestCompatDiscoveryCacheKey|TestRegisterModelsForAuth_CredentialAllowedModels|TestApplyAllowedModels|TestCopilotPluginCatalogPublishesExecutableRoutes|TestDevinPublishedModelRoutes|TestCopilotDecisionsHTTP|TestAntigravityLazyCatalogOnFirstRequest" ./sdk/cliproxy
 go test -run "TestSynthesizeAuthFileAllowedModels|TestDecodeOAuthFileMetadataAllowedModels|TestCredentialFieldPatchAllowedModels" ./internal/watcher/synthesizer ./sdk/auth
 go test -run '^(TestAntigravityUnaryExecuteContinuation|TestAntigravityStreamContinuationNonNativeAutoResumes|TestAntigravityCompactionPreservesToolsAndReplaysReasoningSignatures|TestCopilotHomeDecisionsConfirmation)$' ./internal/runtime/executor

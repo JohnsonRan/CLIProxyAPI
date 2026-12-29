@@ -58,7 +58,7 @@ env:
   # "Combination Conflicts"): <branch>=<base commit>. The base merges the
   # patch tips the compatibility patch was written against.
   COMPAT_BASES: >-
-    tmp/patch/usage-store-exclude-embeddings=2b6e6278efc47f2cef38ca70c0b877cfaa293d56
+    tmp/patch/usage-store-exclude-embeddings=046c2f8eddad577ab13f65ad691cc284139b6ccf
 
 jobs:
   sync-main-with-squash-branches:
@@ -167,7 +167,7 @@ jobs:
           # Tests already red on upstream/main, skipped until upstream fixes them
           # (MAINTAIN.md, "Upstream-Red Tests"). Keep the list exact.
           UPSTREAM_RED='^TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure$'
-          go test -skip "${UPSTREAM_RED}" ./sdk/api/handlers/... ./internal/api/middleware/... ./internal/api/handlers/management/... ./internal/translator/claude/openai/responses/... ./internal/translator/antigravity/openai/chat-completions/... ./internal/translator/common/... ./internal/config/... ./internal/watcher/diff/... ./internal/runtime/executor/helps/... ./internal/managementasset/... ./internal/thinking/... ./internal/registry/... ./internal/auth/codex/... ./sdk/proxyutil/... ./internal/client/codex/models/... ./sdk/cliproxy/auth/... ./internal/client/codex/live/... ./internal/client/musecode/... ./internal/redisqueue/... ./internal/usagestore/... ./sdk/cliproxy/usage/... ./internal/util/... ./internal/signature/... ./internal/pluginhost/...
+          go test -skip "${UPSTREAM_RED}" ./sdk/api/handlers/... ./internal/api/middleware/... ./internal/api/handlers/management/... ./internal/translator/claude/openai/responses/... ./internal/translator/antigravity/openai/chat-completions/... ./internal/translator/common/... ./internal/config/... ./internal/watcher/diff/... ./internal/runtime/executor/helps/... ./internal/managementasset/... ./internal/thinking/... ./internal/registry/... ./internal/auth/codex/... ./sdk/proxyutil/... ./internal/client/codex/models/... ./sdk/cliproxy/auth/... ./sdk/cliproxy/modelcatalog/publication/... ./internal/client/codex/live/... ./internal/client/musecode/... ./internal/redisqueue/... ./internal/usagestore/... ./sdk/cliproxy/usage/... ./internal/util/... ./internal/signature/... ./internal/pluginhost/...
           go test -run "TestServiceRun_RegistersLoadedAuthModelsBeforeListening|TestModelCapabilities|TestBuildOpenAICompatibilityConfigModels|TestFetchOpenAICompatibilityModelIDs|TestMergeDiscoveredCompatModels|TestCompatModelsWithDiscovery|TestDiscoverCompatModelIDs|TestCompatDiscoveryCacheKey|TestRegisterModelsForAuth_CredentialAllowedModels|TestApplyAllowedModels|TestCopilotPluginCatalogPublishesExecutableRoutes|TestDevinPublishedModelRoutes|TestCopilotDecisionsHTTP|TestAntigravityLazyCatalogOnFirstRequest" ./sdk/cliproxy
           go test -run "TestSynthesizeAuthFileAllowedModels|TestDecodeOAuthFileMetadataAllowedModels|TestCredentialFieldPatchAllowedModels" ./internal/watcher/synthesizer ./sdk/auth
           go test -run '^(TestAntigravityUnaryExecuteContinuation|TestAntigravityStreamContinuationNonNativeAutoResumes|TestAntigravityCompactionPreservesToolsAndReplaysReasoningSignatures|TestCopilotHomeDecisionsConfirmation)$' ./internal/runtime/executor
