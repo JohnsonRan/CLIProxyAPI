@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -639,7 +640,7 @@ func (s *Service) appendPluginModels(providerKey string, models []*ModelInfo, ex
 
 // appendFilteredPluginModels also filters static models by the credential's allow-list.
 func (s *Service) appendFilteredPluginModels(providerKey string, models []*ModelInfo, excluded, allowed []string) []*ModelInfo {
-	pluginModels := applyAllowedModels(applyExcludedModels(s.pluginModelsForProvider(providerKey), excluded), allowed)
+	pluginModels := publication.ApplyAllowedModels(publication.ApplyExcludedModels(s.pluginModelsForProvider(providerKey), excluded), allowed)
 	return appendDistinctModels(models, pluginModels)
 }
 
@@ -792,7 +793,7 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	if !strings.EqualFold(strings.TrimSpace(activeAuthKind), coreauth.AuthKindAPIKey) {
 		candidates = normalizeModelsForRegistration(models)
 	}
-	models = applyAllowedModels(applyExcludedModels(models, activeExcluded), authAllowedModels(activeAuth))
+	models = publication.ApplyAllowedModels(publication.ApplyExcludedModels(models, activeExcluded), authAllowedModels(activeAuth))
 	models = applyOAuthModelAliasForAuth(cfg, providerKey, activeAuthKind, activeAuth.Attributes, models)
 	publicationFence := fence
 	if pluginAuthCommitted {
@@ -810,7 +811,7 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	}
 	if len(models) > 0 {
 		models = applyOAuthSettingsForAuth(cfg, providerKey, activeAuthKind, models)
-		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, applyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
+		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, publication.ApplyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
 	}
 	if len(candidates) > 0 {
 		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, nil, candidates)

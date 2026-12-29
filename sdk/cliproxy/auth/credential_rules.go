@@ -223,10 +223,13 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 // SkipsCredentialCooldown reports outcomes that carry diagnostics only.
 func SkipsCredentialCooldown(err *Error) bool { return shouldSkipCredentialCooldown(err) }
 
-// IsRequestScopedFeedback identifies explicitly request-scoped failures and legacy
-// item-not-persisted responses. Hosts can count these without touching credential state.
+// IsRequestScopedFeedback identifies failures hosts can count without changing
+// credential state, including reports from clients that omitted the scope code.
 func IsRequestScopedFeedback(err *Error) bool {
-	return err != nil && (err.IsRequestScoped() || isRequestScopedNotFoundResultError(err))
+	if err == nil || isForceCooldownError(err) {
+		return false
+	}
+	return err.IsRequestScoped() || err.HTTPStatus == http.StatusMethodNotAllowed || isRequestScopedNotFoundResultError(err)
 }
 
 // IsModelSupportFailure reports errors that suspend a model on this credential.
@@ -387,10 +390,21 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 	if weight, ok := a.Metadata[AttributeWeight]; ok {
 		out[AttributeWeight] = weight
 	}
-	if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
-		if value, exists := a.Metadata["aicode_scope_granted"]; exists {
-			granted, _ := value.(bool)
-			out["aicode_scope_granted"] = granted
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "claude":
+		if authRefreshToken(a) != "" {
+			out[claudeRenewalHintKey] = renewalHint(true)
+		}
+	case "codex":
+		if a.hasCodexRefreshGrant(time.Now()) {
+			out[codexRenewalHintKey] = renewalHint(true)
+		}
+	case "antigravity":
+		if hasAntigravityTOSViolation(a) {
+			out[antigravityTOSViolationMetaKey] = true
+		}
+		if scope := AntigravityAICodeScope(a.Metadata); scope != AICodeScopeUnknown {
+			out["aicode_scope_granted"] = scope == AICodeScopeGranted
 		}
 		if project := ResolveAntigravityAICodeQuotaProject(a); project != "" {
 			out["quota_project"] = project
