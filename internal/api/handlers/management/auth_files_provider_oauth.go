@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -54,6 +55,11 @@ type antigravityLoginOAuthService interface {
 type antigravityPKCEOAuthService interface {
 	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
 	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
+}
+
+type antigravityUnifiedPKCEOAuthService interface {
+	BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
 }
 
 type claudeOAuthService interface {
@@ -108,6 +114,10 @@ func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oa
 }
 
 func (h *Handler) RequestAnthropicToken(c *gin.Context) {
+	h.requestAnthropicToken(c, false)
+}
+
+func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -257,7 +267,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", alwaysTrackOutcome)
 		if !okSaved {
 			return
 		}
@@ -314,6 +324,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	}
 
 	isWebUI := isWebUIRequest(c)
+	callbackPort := codexCallbackPort
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/codex/callback")
@@ -322,8 +333,16 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
+		siwcTargetURL, errSIWCTarget := h.managementCallbackURL("/v8/management/oauth/callback")
+		if errSIWCTarget != nil {
+			log.WithError(errSIWCTarget).Error("failed to compute SIWC callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
 		var errStart error
-		if forwarder, errStart = startCallbackForwarder(codexCallbackPort, "codex", targetURL); errStart != nil {
+		if forwarder, errStart = startCallbackForwarderWithTargetResolver(callbackPort, "codex", func(r *http.Request) string {
+			return h.resolveCodexCallbackForwardTarget(r, targetURL, siwcTargetURL)
+		}); errStart != nil {
 			log.WithError(errStart).Error("failed to start codex callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -332,7 +351,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 	go func() {
 		if isWebUI {
-			defer stopCallbackForwarderInstance(codexCallbackPort, forwarder)
+			defer stopCallbackForwarderInstance(callbackPort, forwarder)
 		}
 
 		// Wait for callback file
@@ -591,11 +610,7 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if !alwaysTrackOutcome && !isTargeted {
 		if errSave != nil {
 			log.Errorf("%s: %v", failSaveMessage, errSave)
-			sessionErr := failSaveMessage
-			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
-				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
-			}
-			FailOAuthSessionCommit(state, sessionErr)
+			FailOAuthSessionCommit(state, oauthSaveFailureSessionError(failSaveMessage, errSave))
 			return "", false
 		}
 		CompleteOAuthSession(state)
@@ -603,9 +618,14 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	}
 
 	if errSave != nil && strings.TrimSpace(savedPath) == "" {
-		FailOAuthSessionCommit(state, failSaveMessage)
+		FailOAuthSessionCommit(state, oauthSaveFailureSessionError(failSaveMessage, errSave))
 		log.Errorf("%s: %v", failSaveMessage, errSave)
 		return "", false
+	}
+
+	authID := firstNonEmpty(strings.TrimSpace(record.ID), strings.TrimSpace(record.FileName))
+	if authID == "" && strings.TrimSpace(savedPath) != "" {
+		authID = strings.TrimSpace(h.authIDForPath(savedPath))
 	}
 
 	savedGrantHash := authGrantFingerprint(record)
@@ -617,8 +637,11 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 		adoptErr = "Credential saved to storage, but runtime adoption failed"
 		log.Errorf("%s credential saved to %s, but runtime adoption failed: %v", record.Provider, savedPath, errSave)
 	} else if h != nil && h.authManager != nil {
-		if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
+		if runtimeAuth, okRuntime := h.lookupRuntimeAuthForOAuthOutcome(authID, savedGrantHash); okRuntime && runtimeAuth != nil {
 			if authGrantFingerprint(runtimeAuth) == savedGrantHash || runtimeAuth.AdoptedGrantHash == savedGrantHash {
+				if resolvedID := strings.TrimSpace(runtimeAuth.ID); resolvedID != "" {
+					authID = resolvedID
+				}
 				adopted = true
 				adoptedVersion = runtimeAuth.CredentialVersion
 				adoptedEpoch = runtimeAuth.RegistrationEpoch
@@ -632,13 +655,67 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 
 	var verifyErr string
 	if adopted && isTargeted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
-		if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
+		if _, errVerify := h.authManager.VerifyInference(ctx, authID, target.VerifyModel); errVerify != nil {
 			verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
 		}
 	}
 
-	CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+	CompleteOAuthSessionWithOutcome(state, authID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
 	return savedPath, true
+}
+
+var isWindowsRuntime = func() bool {
+	return runtime.GOOS == "windows"
+}
+
+func isFileBackedRuntimeAuth(auth *coreauth.Auth) bool {
+	if auth == nil || len(auth.Attributes) == 0 || isRuntimeOnlyAuth(auth) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributeSourceBackend]), coreauth.AuthSourceFile) {
+		return true
+	}
+	return strings.TrimSpace(auth.Attributes[coreauth.AttributePath]) != ""
+}
+
+// lookupRuntimeAuthForOAuthOutcome resolves the runtime auth entry for a saved OAuth credential.
+// Exact stored ID lookup always takes precedence; on Windows, if the file watcher normalized a
+// mixed-case file credential ID to lowercase, fall back to the lowercased ID only when the
+// candidate is file-backed and matches the saved grant fingerprint.
+func (h *Handler) lookupRuntimeAuthForOAuthOutcome(authID, savedGrantHash string) (*coreauth.Auth, bool) {
+	if h == nil || h.authManager == nil {
+		return nil, false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return nil, false
+	}
+	if candidate, ok := h.authManager.GetByID(authID); ok && candidate != nil {
+		return candidate, true
+	}
+	savedGrantHash = strings.TrimSpace(savedGrantHash)
+	if !isWindowsRuntime() || savedGrantHash == "" {
+		return nil, false
+	}
+	lowerID := strings.ToLower(authID)
+	if lowerID == authID {
+		return nil, false
+	}
+	candidate, ok := h.authManager.GetByID(lowerID)
+	if !ok || candidate == nil || !isFileBackedRuntimeAuth(candidate) {
+		return nil, false
+	}
+	if authGrantFingerprint(candidate) == savedGrantHash || candidate.AdoptedGrantHash == savedGrantHash {
+		return candidate, true
+	}
+	return nil, false
+}
+
+func oauthSaveFailureSessionError(failSaveMessage string, errSave error) string {
+	if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
+		return fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
+	}
+	return failSaveMessage
 }
 
 func oauthGrantFingerprint(accessToken, refreshToken, email, accountID string) string {
@@ -770,13 +847,16 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	}
 
 	var (
-		pkceSvc      antigravityPKCEOAuthService
-		supportsPKCE bool
-		pkceCodes    *antigravity.PKCECodes
+		unifiedSvc      antigravityUnifiedPKCEOAuthService
+		supportsUnified bool
+		pkceSvc         antigravityPKCEOAuthService
+		supportsPKCE    bool
+		pkceCodes       *antigravity.PKCECodes
 	)
 	if v8Login {
+		unifiedSvc, supportsUnified = authSvc.(antigravityUnifiedPKCEOAuthService)
 		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
-		if supportsPKCE {
+		if supportsUnified || supportsPKCE {
 			var errPKCE error
 			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
 			if errPKCE != nil {
@@ -789,9 +869,12 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
 	var authURL string
-	if supportsPKCE {
+	switch {
+	case supportsUnified:
+		authURL = unifiedSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	case supportsPKCE:
 		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
-	} else {
+	default:
 		authURL = authSvc.BuildAuthURL(state, redirectURI)
 	}
 
@@ -881,9 +964,12 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		}
 		var tokenResp *antigravity.TokenResponse
 		var errToken error
-		if supportsPKCE {
+		switch {
+		case supportsUnified:
+			tokenResp, errToken = unifiedSvc.ExchangeUnifiedCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		case supportsPKCE:
 			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
-		} else {
+		default:
 			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
 		}
 		if errToken != nil {
@@ -1004,7 +1090,7 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		return
 	}
 	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
-	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", true); okSaved {
 		fmt.Println("Antigravity authentication successful")
 	}
 }
@@ -1579,13 +1665,19 @@ func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, sessio
 		var adoptedAuth *coreauth.Auth
 		var adoptErr string
 		if h != nil && h.authManager != nil {
-			if candidate, okAuth := h.authManager.GetByID(session.AuthID); okAuth && candidate != nil {
+			if candidate, okAuth := h.lookupRuntimeAuthForOAuthOutcome(session.AuthID, session.SavedGrantHash); okAuth && candidate != nil {
 				if session.SavedGrantHash != "" {
 					if authGrantFingerprint(candidate) == session.SavedGrantHash ||
 						candidate.AdoptedGrantHash == session.SavedGrantHash {
 						adoptedAuth = candidate
-						if !session.Adopted {
-							oauthSessions.MarkAdopted(state, candidate.CredentialVersion, candidate.RegistrationEpoch)
+						resolvedID := strings.TrimSpace(candidate.ID)
+						idChanged := resolvedID != "" && resolvedID != session.AuthID
+						if idChanged {
+							session.AuthID = resolvedID
+							resp["auth_id"] = resolvedID
+						}
+						if !session.Adopted || idChanged {
+							oauthSessions.MarkAdoptedWithAuthID(state, session.AuthID, candidate.CredentialVersion, candidate.RegistrationEpoch)
 							session.Adopted = true
 							session.AdoptedVersion = candidate.CredentialVersion
 							session.AdoptedEpoch = candidate.RegistrationEpoch
@@ -2342,38 +2434,23 @@ func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
 
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
-	if _, errCfg := googleultra.ResolveClientSettings(cfg); errCfg != nil {
-		log.Warnf("Google AI Ultra OAuth login rejected: %v", errCfg)
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errCfg.Error()})
-		return
-	}
-	authSvc := googleultra.NewGoogleUltraAuth(cfg, nil)
-
 	state, errState := misc.GenerateRandomState()
 	if errState != nil {
 		log.Errorf("Failed to generate state parameter: %v", errState)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
 		return
 	}
-	nonce, errNonce := googleultra.GenerateNonce()
-	if errNonce != nil {
-		log.Errorf("Failed to generate OAuth nonce: %v", errNonce)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate OAuth nonce"})
+	login, errLogin := sdkAuth.BeginBrowserLogin(ctx, cfg, "google-ultra", state, cfg != nil && googleultra.ShouldForceReconsent(cfg.AuthDir))
+	if errLogin != nil {
+		if errors.Is(errLogin, sdkAuth.ErrLoginNotConfigured) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errLogin.Error()})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
+		}
 		return
 	}
-	pkceCodes, errPKCE := googleultra.GeneratePKCECodes()
-	if errPKCE != nil {
-		log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
-	}
-
-	redirectURI := fmt.Sprintf("http://127.0.0.1:%d%s", googleultra.CallbackPort, googleultra.CallbackPath)
-	reconsent := googleultra.ShouldForceReconsent(cfg.AuthDir)
-	authURL := authSvc.BuildAuthURL(state, nonce, redirectURI, pkceCodes.CodeChallenge, reconsent)
-
 	RegisterOAuthSessionWithProxy(state, "google-ultra", sessionProxyURL)
-	respPayload := gin.H{"status": "ok", "url": authURL, "state": state, "expires_in": int(googleultra.SignInTimeout.Seconds())}
+	respPayload := gin.H{"status": "ok", "url": login.URL, "state": state, "expires_in": int(login.Lifetime.Seconds())}
 	bindOAuthSessionTarget(c, state, respPayload)
 
 	isWebUI := isWebUIRequest(c)
@@ -2407,7 +2484,7 @@ func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
 			}
 		}()
 
-		deadline := time.Now().Add(googleultra.SignInTimeout)
+		deadline := time.Now().Add(login.Lifetime)
 		var authCode string
 		for {
 			if !IsOAuthSessionPending(state, "google-ultra") {
@@ -2442,25 +2519,17 @@ func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		credentialCtx, cancel := context.WithTimeout(ctx, googleultra.TokenTimeout)
-		defer cancel()
-
-		tokenResp, dpopJWK, identity, errExchange := authSvc.ExchangeCode(credentialCtx, authCode, pkceCodes.CodeVerifier, redirectURI, nonce)
+		record, errExchange := sdkAuth.CompleteBrowserLogin(ctx, cfg, login.SessionProvider, state, authCode, login.SessionData, nil)
 		if errExchange != nil {
 			if errors.Is(errExchange, googleultra.ErrScopeMissing) || errors.Is(errExchange, googleultra.ErrMissingRefreshToken) {
 				googleultra.MarkReconsentRequired(cfg.AuthDir)
 			}
-			log.Errorf("google-ultra token exchange failed: %s", redactSessionProxyInString(errExchange.Error(), sessionProxyURL))
+			log.Error("google-ultra token exchange failed")
 			SetOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
 		googleultra.ClearReconsentRequired(cfg.AuthDir)
 
-		record := sdkAuth.BuildGoogleUltraLoginAuth(tokenResp, dpopJWK, identity)
-		if record == nil || credentialCtx.Err() != nil {
-			SetOAuthSessionError(state, "Incomplete or expired login credential")
-			return
-		}
 		if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "google-ultra", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
 			fmt.Println("Google AI Ultra authentication successful")
 		}

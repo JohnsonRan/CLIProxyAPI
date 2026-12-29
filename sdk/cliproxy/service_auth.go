@@ -19,19 +19,7 @@ import (
 
 // newDefaultAuthManager creates a default authentication manager with supported OAuth providers.
 func newDefaultAuthManager() *sdkAuth.Manager {
-	return sdkAuth.NewManager(
-		sdkAuth.GetTokenStore(),
-		sdkAuth.NewCodexAuthenticator(),
-		sdkAuth.NewClaudeAuthenticator(),
-		sdkAuth.NewAntigravityAuthenticator(),
-		sdkAuth.NewKimiAuthenticator(),
-		sdkAuth.NewKimiAIAuthenticator(),
-		sdkAuth.NewKimiAIDotAuthenticator(),
-		sdkAuth.NewXAIAuthenticator(),
-		sdkAuth.NewDevinAuthenticator(),
-		sdkAuth.NewMetaAuthenticator(),
-		sdkAuth.NewGoogleUltraAuthenticator(),
-	)
+	return sdkAuth.NewDefaultManager(sdkAuth.GetTokenStore())
 }
 
 func (s *Service) ensureAuthUpdateQueue(ctx context.Context) {
@@ -493,8 +481,9 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 		}
 	}
 	if !auth.HasFileSnapshot() && !existing.Disabled && existing.Status != coreauth.StatusDisabled && !auth.Disabled && auth.Status != coreauth.StatusDisabled {
-		if !coreauth.CredentialsChanged(existing, auth) {
-			auth.LastRefreshedAt = existing.LastRefreshedAt
+		credChanged := coreauth.CredentialsChanged(existing, auth)
+		auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
+		if !credChanged {
 			auth.NextRefreshAfter = existing.NextRefreshAfter
 		}
 		if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
