@@ -240,7 +240,10 @@ or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;
 an explicit provider must match that state. Poll until the status is `ok` or
 `error`; `wait` means the login is still pending. Callback acceptance alone does
-not mean credential exchange and persistence have completed.
+not mean credential exchange and persistence have completed. For `codex`, `claude`,
+`antigravity`, and `devin` logins (as well as targeted re-logins), a completed
+`/oauth/status` response also reports the persisted credential `auth_id` along
+with `saved`, `adopted`, and recovery status fields.
 
 Import uses `POST /v8/management/oauth/import?provider=vertex`. The `provider`
 query parameter is required; Vertex is currently the supported import provider.
@@ -288,19 +291,24 @@ Content-Type: application/json
 ```
 
 The v8 callback also accepts `state`, `code`, and `client_id` directly as POST JSON
-fields or GET query parameters. SIWC requires the **issued** `client_id` from the
-callback; the authorization URL's `dynamic_agent_client` is not a substitute.
-Error callbacks can supply `error` instead of `code` and `client_id`. Conflicting
-parameters are rejected. The target, PKCE verifier, device ID, and redirect URI
-are retained on the server and cannot be changed by a callback. Callback values
-are handed directly to the SIWC session rather than written to legacy callback
-files. Neither callbacks nor status responses return tokens.
+fields or GET query parameters. Initial SIWC binding requires the **issued**
+`client_id` from the callback; the authorization URL's `dynamic_agent_client` is
+not a substitute. When rebinding a credential that already stores an issued
+`siwc.client_id`, the server reuses that registration on the authorization URL
+(without `agent_name_hint`), accepts callbacks that omit `client_id` or return the
+same `client_id`, and rejects callbacks with a different `client_id` without
+exchanging tokens. Error callbacks can supply `error` instead of `code` and
+`client_id`. Conflicting parameters are rejected. The target, PKCE verifier, device
+ID, saved client ID, and redirect URI are retained on the server and cannot be
+changed by a callback. Callback values are handed directly to the SIWC session
+rather than written to legacy callback files. Neither callbacks nor status responses
+return tokens.
 
 Poll `GET /oauth/status?state=<state>` until `ok` or `error`. `wait` means binding
 has not completed, including while tokens are being exchanged. Success means the
 new `siwc` partition and `use_siwc=true` have been saved and published to the auth
 manager. Other credential fields are retained. Rebinding explicitly replaces the
-SIWC partition and reuses a valid existing device ID.
+SIWC partition while reusing a valid existing device ID and issued client ID.
 
 `DELETE /oauth/session?state=<state>` cancels a pending binding. Cancellation that
 wins the commit gate prevents saving a late token response; cancellation after

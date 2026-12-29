@@ -477,8 +477,10 @@ func RescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool 
 		}
 		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
 			preservedSeq := shadow.cooldownRecordedSeq
+			prevState := state.cloneShallow()
 			*state = *shadow.cloneShallow()
 			state.cooldownRecordedSeq = preservedSeq
+			preserveModelStateRecoveryWatermarks(state, prevState)
 			state.credentialQuotaPropagated = false
 			state.credentialQuotaShadow = nil
 			state.UpdatedAt = now
@@ -543,6 +545,11 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 			cleared = clearCooldownStateForAuth(auth, now)
 		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
+			if cleared {
+				if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+					auth.availabilityRecoveredSeq = seq
+				}
+			}
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
 			cleared = RescopeDevinCredentialQuotaForModelCooling(auth, now)
 		}
@@ -588,7 +595,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		preLoadBaselines[id] = restoreAuthBaseline{
 			credentialVersion: auth.CredentialVersion,
 			registrationEpoch: auth.RegistrationEpoch,
-			lastRefreshedAt:   auth.LastRefreshedAt,
+			lastRefreshedAt:   auth.EffectiveLastRefreshedAt(),
 		}
 	}
 	m.mu.RUnlock()
@@ -619,7 +626,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		}
 		return auth.CredentialVersion != base.credentialVersion ||
 			auth.RegistrationEpoch != base.registrationEpoch ||
-			!auth.LastRefreshedAt.Equal(base.lastRefreshedAt)
+			!auth.EffectiveLastRefreshedAt().Equal(base.lastRefreshedAt)
 	}
 	for _, record := range records {
 		if strings.TrimSpace(record.Model) == "" {
@@ -677,6 +684,9 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		if auth := m.auths[authID]; auth != nil {
 			if m.cooldownDisabledForAuth(auth) {
 				if clearDisabledCooldownStateForAuth(auth, now) {
+					if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+						auth.availabilityRecoveredSeq = seq
+					}
 					snapshotsByID[authID] = auth.Clone()
 				}
 			} else if m.devinModelLevelCoolingEnabled() {
@@ -792,7 +802,8 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	seedInitialForceCooldownDeadlines(auth)
 	outerForceUntil := recordOuterForceUntil(record)
 	indepForceUntil := recordIndependentForceUntil(record)
-	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!auth.LastRefreshedAt.IsZero() && auth.LastRefreshedAt.After(updatedAt))
+	lastRefreshedAt := auth.EffectiveLastRefreshedAt()
+	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!lastRefreshedAt.IsZero() && lastRefreshedAt.After(updatedAt))
 	if model == "" {
 		recordNonAuthRetry := record.NonAuthCredentialRetryAfter
 		if !record.NonAuthCredentialRetryEvaluated && recordNonAuthRetry.IsZero() && record.CredentialRetryAfter.After(now) && !isRefreshClearableCredentialError(record.LastError) {
@@ -1656,8 +1667,10 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 			if shadow := state.credentialQuotaShadow; shadow != nil {
 				if keptShadow, _ := clampStateToForceDeadline(shadow, now); keptShadow {
 					preservedSeq := shadow.cooldownRecordedSeq
+					prevState := state.cloneShallow()
 					*state = *shadow.cloneShallow()
 					state.cooldownRecordedSeq = preservedSeq
+					preserveModelStateRecoveryWatermarks(state, prevState)
 					state.credentialQuotaPropagated = false
 					state.credentialQuotaShadow = nil
 					state.UpdatedAt = now
@@ -1865,6 +1878,16 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
+	if resetSeq := m.currentExecutionSeq(); resetSeq > 0 {
+		if resetSeq > auth.quotaResetSeq {
+			auth.quotaResetSeq = resetSeq
+		}
+		for _, state := range auth.ModelStates {
+			if state != nil && resetSeq > state.quotaResetSeq {
+				state.quotaResetSeq = resetSeq
+			}
+		}
+	}
 	// The management callback lists the models reconciled by the account reset,
 	// including siblings that only carried the propagated account quota.
 	for key := range auth.ModelStates {
@@ -1879,14 +1902,19 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	models = dedupeStrings(models)
 	auth.Generation++
 	auth.UpdatedAt = now
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 	snapshot = auth.Clone()
 	if trackCooldownState {
 		cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+	} else if adoptedCooldown {
+		cooldownStateChanged = true
 	}
-	errPersist := m.persistLocked(ctx, auth)
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted {
+		m.queueRefreshReschedule(authID)
+	}
 
 	defer func() {
 		if cooldownStateChanged {
@@ -2370,7 +2398,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if routedModel != "" {
 		result.Model = routedModel
 	}
-	if m != nil {
+	// Do not hand an already reduced result to newly registered consumers.
+	snapshot, _ := ctx.Value(streamResultSnapshotKey{}).(*streamResultSnapshot)
+	if snapshot != nil {
+		// A reentrant callback may reuse ctx for an unrelated result.
+		ctx = context.WithValue(ctx, streamResultSnapshotKey{}, nil)
+	} else if m != nil {
 		if policy := m.ResultPolicy(); policy != nil {
 			result = policy.ApplyResultPolicy(ctx, result)
 			if result.AuthID == "" {
@@ -2387,6 +2420,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
 	appliedVerification := false
+	adoptedCredentials := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
@@ -2407,7 +2441,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			m.mu.Unlock()
 			releaseMutation()
 			if !result.stateOnly {
-				m.hook.OnResult(ctx, result)
+				m.hook.onResult(ctx, result, snapshot)
 			}
 			m.publishErrorEvent(result, nil)
 			return false
@@ -2433,6 +2467,18 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				modelKey = m.resolveMarkResultModelKeyLocked(auth, modelKey, result.RouteModel)
 			}
 		}
+		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
+		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		if effect.stale {
+			m.mu.Unlock()
+			releaseMutation()
+			if !result.stateOnly {
+				m.hook.onResult(ctx, result, snapshot)
+			}
+			m.publishErrorEvent(result, nil)
+			return false
+		}
 		if !result.stateOnly {
 			auth.recordRecentRequest(now, result.Success)
 			if result.Success {
@@ -2441,9 +2487,6 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				auth.Failed++
 			}
 		}
-		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
-		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
-		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
@@ -2451,11 +2494,17 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
+		if adopted {
+			adoptedCredentials = true
+			recheckRefresh = true
+		}
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-			cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+			cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		} else if adoptedCooldown {
+			cooldownStateChanged = true
 		}
 	}
 	m.mu.Unlock()
@@ -2464,7 +2513,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
@@ -2497,20 +2546,310 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 
 	if !result.stateOnly {
-		m.hook.OnResult(ctx, result)
+		m.hook.onResult(ctx, result, snapshot)
 	}
 	m.publishErrorEvent(result, authSnapshot)
-	m.updateSessionAffinity(result)
+	if snapshot == nil {
+		m.updateSessionAffinity(result)
+	}
 	return appliedVerification
 }
 
 type credentialResultEffect struct {
+	stale                       bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
 	releasedCredentialQuota     bool
 	appliedVerification         bool
 	credentialScope             bool
+}
+
+func preserveModelStateRecoveryWatermarks(dst, src *ModelState) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.availabilityRecoveredSeq > dst.availabilityRecoveredSeq {
+		dst.availabilityRecoveredSeq = src.availabilityRecoveredSeq
+	}
+	if src.quotaResetSeq > dst.quotaResetSeq {
+		dst.quotaResetSeq = src.quotaResetSeq
+	}
+	if src.cooldownExpiredSeq > dst.cooldownExpiredSeq {
+		dst.cooldownExpiredSeq = src.cooldownExpiredSeq
+	}
+	dst.QuotaResetFenceAt = laterTime(dst.QuotaResetFenceAt, src.QuotaResetFenceAt)
+}
+
+func resetModelStateExecutionSeqWatermarks(state *ModelState) {
+	if state == nil {
+		return
+	}
+	state.cooldownRecordedSeq = 0
+	state.availabilityRecoveredSeq = 0
+	state.quotaResetSeq = 0
+	state.cooldownExpiredSeq = 0
+	if state.credentialQuotaShadow != nil {
+		resetModelStateExecutionSeqWatermarks(state.credentialQuotaShadow)
+	}
+}
+
+func resetAuthExecutionSeqWatermarks(auth *Auth) {
+	if auth == nil {
+		return
+	}
+	auth.cooldownRecordedSeq = 0
+	auth.availabilityRecoveredSeq = 0
+	auth.quotaResetSeq = 0
+	auth.cooldownExpiredSeq = 0
+	for _, state := range auth.ModelStates {
+		resetModelStateExecutionSeqWatermarks(state)
+	}
+}
+
+func promoteExpiredAuthCooldownWatermarks(auth *Auth, now time.Time) {
+	if auth == nil || auth.cooldownRecordedSeq == 0 {
+		return
+	}
+	expiredQuota, expiredNonQuota := hasExpiredAuthCooldown(auth, now)
+	if expiredQuota && auth.cooldownRecordedSeq > auth.quotaResetSeq {
+		auth.quotaResetSeq = auth.cooldownRecordedSeq
+	}
+	if expiredNonQuota && auth.cooldownRecordedSeq > auth.cooldownExpiredSeq {
+		auth.cooldownExpiredSeq = auth.cooldownRecordedSeq
+	}
+}
+
+func modelStateHasRecoveryWatermarks(state *ModelState) bool {
+	if state == nil {
+		return false
+	}
+	return state.availabilityRecoveredSeq > 0 ||
+		state.quotaResetSeq > 0 ||
+		state.cooldownExpiredSeq > 0 ||
+		!state.QuotaResetFenceAt.IsZero()
+}
+
+func promoteExpiredModelCooldownWatermarks(state *ModelState, now time.Time) {
+	if state == nil || state.cooldownRecordedSeq == 0 || isUnauthorizedModelState(state) {
+		return
+	}
+	if state.Unavailable && state.NextRetryAfter.After(now) {
+		return
+	}
+	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
+		return
+	}
+	if state.Quota.Exceeded || state.Quota.Reason == "quota" || state.Quota.Reason == "credential_quota" || !state.Quota.NextRecoverAt.IsZero() {
+		if state.cooldownRecordedSeq > state.quotaResetSeq {
+			state.quotaResetSeq = state.cooldownRecordedSeq
+		}
+		return
+	}
+	if !state.NextRetryAfter.IsZero() {
+		if state.cooldownRecordedSeq > state.cooldownExpiredSeq {
+			state.cooldownExpiredSeq = state.cooldownRecordedSeq
+		}
+	}
+}
+
+func preserveAuthRecoveryWatermarks(dst, src *Auth) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.availabilityRecoveredSeq > dst.availabilityRecoveredSeq {
+		dst.availabilityRecoveredSeq = src.availabilityRecoveredSeq
+	}
+	if src.quotaResetSeq > dst.quotaResetSeq {
+		dst.quotaResetSeq = src.quotaResetSeq
+	}
+	if src.cooldownExpiredSeq > dst.cooldownExpiredSeq {
+		dst.cooldownExpiredSeq = src.cooldownExpiredSeq
+	}
+	for model, state := range dst.ModelStates {
+		if state == nil {
+			continue
+		}
+		preserveModelStateRecoveryWatermarks(state, src.ModelStates[model])
+	}
+}
+
+func modelStateHasActiveImpairment(auth *Auth, state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if hasActiveModelCooldown(auth, state, now) || isUnauthorizedModelState(state) {
+		return true
+	}
+	return state.Unavailable && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero()
+}
+
+func authStateHasActiveImpairment(auth *Auth, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	if isAuthActiveCooldown(auth, now) ||
+		auth.credentialRetryAfter.After(now) ||
+		auth.nonAuthCredentialRetryAfter.After(now) ||
+		effectiveAuthForceUntil(auth).After(now) {
+		return true
+	}
+	return auth.Unavailable && auth.NextRetryAfter.IsZero() && auth.Quota.NextRecoverAt.IsZero()
+}
+
+func isAuthTokenRejectionFailure(result Result) bool {
+	if result.Success || result.Error == nil {
+		return false
+	}
+	if rejectsAccessToken(result) {
+		return true
+	}
+	return isInvalidGrantResultError(result.Error) ||
+		result.Error.Code == ErrorCodeTerminalUnauthorized ||
+		result.Error.Code == antigravityTerminalOAuthGrantCode
+}
+
+func isQuotaOrRateLimitFailure(result Result, policy CredentialResultPolicy) bool {
+	if result.Success || result.Error == nil {
+		return false
+	}
+	if policy.QuotaFailure(result) {
+		return true
+	}
+	return statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
+		!isCloudflareChallengeResultError(result.Error) &&
+		!isInvalidGrantResultError(result.Error) &&
+		!isCreditBalanceTooLowResultError(result.Error)
+}
+
+func hasActiveModelCooldown(auth *Auth, state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
+		if auth != nil && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+			return true
+		}
+		return isModelStateActiveCooldown(state.credentialQuotaShadow, now)
+	}
+	return isModelStateActiveCooldown(state, now)
+}
+
+func hasExpiredModelCooldown(auth *Auth, state *ModelState, now time.Time) (expiredQuota bool, expiredNonQuota bool) {
+	if state == nil || isUnauthorizedModelState(state) {
+		return false, false
+	}
+	if state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
+		return false, false
+	}
+	if hasActiveModelCooldown(auth, state, now) {
+		return false, false
+	}
+	if state.Quota.Exceeded || state.Quota.Reason == "quota" || state.Quota.Reason == "credential_quota" || !state.Quota.NextRecoverAt.IsZero() {
+		return true, false
+	}
+	return false, true
+}
+
+func hasExpiredAuthCooldown(auth *Auth, now time.Time) (expiredQuota bool, expiredNonQuota bool) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+		return false, false
+	}
+	if auth.Quota.Reason == "credential_quota" && !auth.Quota.NextRecoverAt.IsZero() && !auth.Quota.NextRecoverAt.After(now) {
+		expiredQuota = true
+	}
+	hasNonCredQuotaDeadline := (!auth.NextRetryAfter.IsZero() && auth.Quota.Reason != "credential_quota") ||
+		(!auth.Quota.NextRecoverAt.IsZero() && auth.Quota.Reason != "credential_quota") ||
+		!auth.credentialRetryAfter.IsZero()
+	if hasNonCredQuotaDeadline && !isAuthActiveCooldown(auth, now) && !auth.credentialRetryAfter.After(now) {
+		expiredNonQuota = true
+	}
+	return expiredQuota, expiredNonQuota
+}
+
+func isStaleExecutionForAvailability(auth *Auth, modelState *ModelState, result Result, now time.Time, policy CredentialResultPolicy) bool {
+	if auth == nil || result.ExecutionSeq == 0 {
+		return false
+	}
+	seq := result.ExecutionSeq
+	if result.Success {
+		if auth.availabilityRecoveredSeq > 0 && seq <= auth.availabilityRecoveredSeq {
+			return true
+		}
+		if modelState != nil && modelState.availabilityRecoveredSeq > 0 && seq <= modelState.availabilityRecoveredSeq {
+			return true
+		}
+		if auth.quotaResetSeq > 0 && seq <= auth.quotaResetSeq {
+			return true
+		}
+		if modelState != nil && modelState.quotaResetSeq > 0 && seq <= modelState.quotaResetSeq {
+			return true
+		}
+		if auth.cooldownExpiredSeq > 0 && seq <= auth.cooldownExpiredSeq && !hasActiveModelCooldown(auth, modelState, now) {
+			return true
+		}
+		if modelState != nil && modelState.cooldownExpiredSeq > 0 && seq <= modelState.cooldownExpiredSeq {
+			return true
+		}
+		if modelState != nil && modelState.cooldownRecordedSeq > 0 && seq <= modelState.cooldownRecordedSeq {
+			expiredQuota, expiredNonQuota := hasExpiredModelCooldown(auth, modelState, now)
+			if expiredQuota || expiredNonQuota {
+				return true
+			}
+		}
+		if auth.cooldownRecordedSeq > 0 && seq <= auth.cooldownRecordedSeq {
+			expiredQuota, expiredNonQuota := hasExpiredAuthCooldown(auth, now)
+			if expiredQuota || (expiredNonQuota && !hasActiveModelCooldown(auth, modelState, now)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Token/grant rejections against the unchanged active credential must still
+	// condemn the active token and schedule refresh; rotation staleness is
+	// already guarded by RegistrationEpoch and CredentialVersion in
+	// isStaleExecutionResult.
+	if isAuthTokenRejectionFailure(result) {
+		return false
+	}
+	if auth.availabilityRecoveredSeq > 0 && seq <= auth.availabilityRecoveredSeq {
+		return true
+	}
+	if modelState != nil && modelState.availabilityRecoveredSeq > 0 && seq <= modelState.availabilityRecoveredSeq {
+		return true
+	}
+	isQuotaLike := isQuotaOrRateLimitFailure(result, policy)
+	if isQuotaLike {
+		if auth.quotaResetSeq > 0 && seq <= auth.quotaResetSeq {
+			return true
+		}
+		if modelState != nil && modelState.quotaResetSeq > 0 && seq <= modelState.quotaResetSeq {
+			return true
+		}
+	}
+	if auth.cooldownExpiredSeq > 0 && seq <= auth.cooldownExpiredSeq && !hasActiveModelCooldown(auth, modelState, now) {
+		return true
+	}
+	if modelState != nil && modelState.cooldownExpiredSeq > 0 && seq <= modelState.cooldownExpiredSeq {
+		return true
+	}
+	if modelState != nil && modelState.cooldownRecordedSeq > 0 && seq <= modelState.cooldownRecordedSeq {
+		expiredQuota, expiredNonQuota := hasExpiredModelCooldown(auth, modelState, now)
+		if (expiredQuota && isQuotaLike) || expiredNonQuota {
+			return true
+		}
+	}
+	if auth.cooldownRecordedSeq > 0 && seq <= auth.cooldownRecordedSeq {
+		expiredQuota, expiredNonQuota := hasExpiredAuthCooldown(auth, now)
+		if expiredQuota && isQuotaLike {
+			return true
+		}
+		if expiredNonQuota && !hasActiveModelCooldown(auth, modelState, now) {
+			return true
+		}
+	}
+	return false
 }
 
 func rejectsAccessToken(result Result) bool {
@@ -2520,18 +2859,23 @@ func rejectsAccessToken(result Result) bool {
 func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken bool, currentSeq func() uint64) credentialResultEffect {
 	var effect credentialResultEffect
 	result.Model = modelKey
+	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 	if policy.FeedbackStale(auth, result, nil) {
+		effect.stale = true
+		return effect
+	}
+	modelState := existingModelState(auth, modelKey)
+	if isStaleExecutionForAvailability(auth, modelState, result, now, policy) {
+		effect.stale = true
 		return effect
 	}
 	wasDisabled := auth.Disabled
-	modelState := existingModelState(auth, modelKey)
 	wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 	var modelExecution, observed, reset time.Time
 	if modelState != nil {
 		modelExecution, observed, reset = modelState.UpdatedAt, modelState.LastObservedAt, modelState.QuotaResetAt
 	}
 	hadAccountRetry := auth.credentialRetryAfter.After(now)
-	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 
 	// retainModelCooldown pins a still-live model cooldown against a success
 	// from an execution dispatched before that cooldown was recorded. Such a
@@ -2557,6 +2901,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 
 	isDisabled := auth.Disabled || auth.Status == StatusDisabled
 	if result.Success {
+		recoverySeq := result.ExecutionSeq
+		if recoverySeq == 0 && currentSeq != nil {
+			recoverySeq = currentSeq()
+		}
 		if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
 			!isDisabled && !wasTerminalUnauthorized &&
 			!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
@@ -2565,6 +2913,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			// credential_quota cooldown was recorded proves the quota is available again.
 			releaseCredentialQuota(auth, auth.Clone(), now, false)
 			effect.releasedCredentialQuota = true
+			if recoverySeq > auth.quotaResetSeq {
+				auth.quotaResetSeq = recoverySeq
+			}
 		}
 		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
 			auth.InferenceVerified = true
@@ -2582,9 +2933,16 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			auth.Unavailable = true
 		} else if wasTerminalUnauthorized {
 			if modelKey != "" {
+				modelWasActive := modelStateHasActiveImpairment(auth, existingModelState(auth, modelKey), now)
 				state := ensureModelState(auth, modelKey)
 				modelState = state
+				if !modelWasActive {
+					promoteExpiredModelCooldownWatermarks(state, now)
+				}
 				resetModelState(state, now)
+				if modelWasActive && recoverySeq > state.availabilityRecoveredSeq {
+					state.availabilityRecoveredSeq = recoverySeq
+				}
 			}
 		} else if effect.releasedCredentialQuota {
 			// releaseCredentialQuota already cleared the credential_quota layer and
@@ -2592,20 +2950,38 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			// skip the generic success reset so those independent timers survive.
 			if modelKey != "" {
 				modelState = existingModelState(auth, modelKey)
+				if modelState != nil && !isModelStateActiveCooldown(modelState, now) && recoverySeq > modelState.availabilityRecoveredSeq {
+					modelState.availabilityRecoveredSeq = recoverySeq
+				}
 			}
 		} else if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 			// Retain active credential-scoped cooldown
 		} else if retainModelCooldown || retainAuthCooldown || retainCredentialRetry {
 			// Retain a cooldown recorded after this execution was dispatched.
 		} else if modelKey != "" {
+			modelWasActive := modelStateHasActiveImpairment(auth, existingModelState(auth, modelKey), now)
+			hadActiveAuthRetry := auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now)
+			hadExpiredAuthRetry := !hadActiveAuthRetry && (!auth.credentialRetryAfter.IsZero() || !auth.nonAuthCredentialRetryAfter.IsZero())
 			state := ensureModelState(auth, modelKey)
 			modelState = state
+			if !modelWasActive {
+				promoteExpiredModelCooldownWatermarks(state, now)
+			}
 			resetModelState(state, now)
+			if modelWasActive && recoverySeq > state.availabilityRecoveredSeq {
+				state.availabilityRecoveredSeq = recoverySeq
+			}
+			if hadExpiredAuthRetry && auth.cooldownRecordedSeq > auth.cooldownExpiredSeq {
+				auth.cooldownExpiredSeq = auth.cooldownRecordedSeq
+			}
 			auth.credentialRetryAfter = time.Time{}
 			auth.authCredentialRebindUntil = time.Time{}
 			auth.nonAuthCredentialRetryAfter = time.Time{}
 			auth.nonAuthCredentialLastError = nil
 			auth.nonAuthCredentialRebindUntil = time.Time{}
+			if hadActiveAuthRetry && recoverySeq > auth.availabilityRecoveredSeq {
+				auth.availabilityRecoveredSeq = recoverySeq
+			}
 			updateAggregatedAvailability(auth, now)
 			if !auth.Disabled && auth.Status != StatusDisabled && (!hasModelError(auth, now) || recoveredModelSummary(auth, now)) && !effectiveAuthForceUntil(auth).After(now) {
 				auth.LastError = nil
@@ -2613,7 +2989,17 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				auth.Status = StatusActive
 			}
 		} else {
+			authWasActive := authStateHasActiveImpairment(auth, now)
+			if !authWasActive {
+				promoteExpiredAuthCooldownWatermarks(auth, now)
+				for _, st := range auth.ModelStates {
+					promoteExpiredModelCooldownWatermarks(st, now)
+				}
+			}
 			clearAuthStateOnSuccess(auth, now)
+			if authWasActive && recoverySeq > auth.availabilityRecoveredSeq {
+				auth.availabilityRecoveredSeq = recoverySeq
+			}
 		}
 	} else {
 		if modelKey != "" {
@@ -2636,6 +3022,8 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					!(auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
 					releaseModelWrap(state, now)
 				}
+				promoteExpiredModelCooldownWatermarks(state, now)
+				promoteExpiredAuthCooldownWatermarks(auth, now)
 				// Two-layer handling (issue #6690): while an auth-level
 				// credential quota wraps the credential, a non-credential
 				// own failure is applied to the independent layer (shadow)
@@ -2648,6 +3036,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				ownLayerPending := !result.CredentialScope &&
 					auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				if ownLayerPending {
+					prevState := state.cloneShallow()
 					if state.credentialQuotaShadow != nil {
 						preservedSeq := state.credentialQuotaShadow.cooldownRecordedSeq
 						*state = *state.credentialQuotaShadow.cloneShallow()
@@ -2656,6 +3045,8 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						fresh := &ModelState{}
 						*state = *fresh
 					}
+					preserveModelStateRecoveryWatermarks(state, prevState)
+					promoteExpiredModelCooldownWatermarks(state, now)
 				}
 				seedInitialForceCooldownDeadlines(auth)
 				seedModelForceCooldownDeadline(state)
@@ -2983,7 +3374,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					if result.CredentialScope && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.credQuotaForceUntil.After(now) && auth.Quota.NextRecoverAt.After(now) {
 						lastErr := cloneError(state.LastError)
 						statusMsg := state.StatusMessage
+						prevState := state.cloneShallow()
 						*state = *savedOuterState
+						preserveModelStateRecoveryWatermarks(state, prevState)
 						state.LastError = lastErr
 						state.StatusMessage = statusMsg
 						state.Unavailable = true
@@ -3062,6 +3455,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						outer.credentialQuotaShadow = nil
 					}
 					outer.cooldownRecordedSeq = cooldownSeq
+					preserveModelStateRecoveryWatermarks(outer, state)
 					// A composed outer state is wrapped by definition; stamp it so
 					// a later credential report cannot mistake it for unwrapped.
 					outer.credentialQuotaPropagated = true
@@ -3150,6 +3544,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				// terminal until explicitly re-enabled; a late auth-level failure
 				// must not overwrite its disabled state or arm a new cooldown.
 			} else if !wasTerminalUnauthorized {
+				promoteExpiredAuthCooldownWatermarks(auth, now)
 				prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
 				prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
@@ -3285,7 +3680,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		// it with a generic error status.
 	} else if rejectsToken && authHasRefreshCredential(auth) {
 		if auth.NextRefreshAfter.IsZero() {
-			if !auth.LastRefreshedAt.IsZero() && now.Sub(auth.LastRefreshedAt) < refreshFailureBackoff {
+			if lastRefreshedAt := auth.EffectiveLastRefreshedAt(); !lastRefreshedAt.IsZero() && now.Sub(lastRefreshedAt) < refreshFailureBackoff {
 				auth.NextRefreshAfter = now.Add(refreshFailureBackoff)
 			} else {
 				auth.NextRefreshAfter = now
@@ -3312,6 +3707,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else {
 			modelState.LastObservedAt = laterTime(observed, result.ObservedAt)
 			if (result.Success || policy.QuotaFailure(result)) && (result.ObservedAt.IsZero() || result.ObservedAt.After(reset)) {
+				modelState.QuotaResetFenceAt = laterTime(modelState.QuotaResetFenceAt, reset)
 				modelState.QuotaResetAt = time.Time{}
 			}
 		}
@@ -3372,6 +3768,9 @@ func (m *Manager) updateSessionAffinity(result Result) {
 
 func (m *Manager) recordExecutionResult(ctx context.Context, result Result, auth *Auth, ephemeral bool) {
 	if auth != nil {
+		if !result.accountIDCaptured {
+			result.captureConfiguredAccountID(auth)
+		}
 		if result.CredentialVersion == 0 {
 			result.CredentialVersion = auth.CredentialVersion
 		}
@@ -3437,6 +3836,7 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	}
 
 	var authSnapshot *Auth
+	var adopted, adoptedCooldown bool
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
 	m.mu.Lock()
@@ -3457,11 +3857,18 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 		}
 		auth.Generation++
 		auth.UpdatedAt = now
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 		authSnapshot = auth.Clone()
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted && authSnapshot != nil {
+		m.RefreshSchedulerEntry(authSnapshot.ID)
+		m.queueRefreshReschedule(authSnapshot.ID)
+	}
+	if adoptedCooldown {
+		m.persistCooldownStates(context.Background())
+	}
 
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, authSnapshot)
@@ -3662,6 +4069,8 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.cooldownRecordedSeq > merged.cooldownRecordedSeq {
 		merged.cooldownRecordedSeq = source.cooldownRecordedSeq
 	}
+	preserveModelStateRecoveryWatermarks(&merged, target)
+	preserveModelStateRecoveryWatermarks(&merged, source)
 	merged.forceCooldownUntil = target.forceCooldownUntil
 	if source.forceCooldownUntil.After(merged.forceCooldownUntil) {
 		merged.forceCooldownUntil = source.forceCooldownUntil
@@ -3887,6 +4296,9 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		return
 	}
 	if !auth.credentialRetryAfter.IsZero() && !auth.credentialRetryAfter.After(now) {
+		if auth.cooldownRecordedSeq > auth.cooldownExpiredSeq {
+			auth.cooldownExpiredSeq = auth.cooldownRecordedSeq
+		}
 		auth.credentialRetryAfter = time.Time{}
 	}
 	if !auth.authCredentialRebindUntil.IsZero() && !auth.authCredentialRebindUntil.After(now) {
@@ -3912,8 +4324,16 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		}
 		return
 	}
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && !auth.Quota.NextRecoverAt.IsZero() && !auth.Quota.NextRecoverAt.After(now) {
+		if auth.cooldownRecordedSeq > auth.quotaResetSeq {
+			auth.quotaResetSeq = auth.cooldownRecordedSeq
+		}
+	}
 	activeAuthForce := effectiveAuthForceUntil(auth)
 	if !activeAuthForce.After(now) && !auth.forceCooldownUntil.IsZero() {
+		if auth.cooldownRecordedSeq > auth.cooldownExpiredSeq {
+			auth.cooldownExpiredSeq = auth.cooldownRecordedSeq
+		}
 		auth.forceCooldownUntil = time.Time{}
 	}
 	var models ModelAvailabilitySummary
@@ -5284,7 +5704,7 @@ func isTOSViolationResultError(err *Error) bool {
 }
 
 func (m *Manager) antigravityRefreshPolicy(auth *Auth) RefreshPolicy {
-	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+	if m == nil || auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return RefreshPolicy{}
 	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
