@@ -195,6 +195,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			err = errDo
 			return nil, err
 		}
+		if err = helps.DecodeHTTPResponseBody(httpResp); err != nil {
+			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			return nil, err
+		}
 		if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 			bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(httpResp)
 			if errRead == nil {
@@ -615,6 +620,14 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				currentHTTPStatus = nextResp.StatusCode
 				currentPhase = antigravityStreamPhaseAwaitingFrame
+				if errDecode := helps.DecodeHTTPResponseBody(nextResp); errDecode != nil {
+					streamErr = errDecode
+					stopDeliverySupport()
+					helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+					return false
+				}
 				if nextResp.StatusCode < http.StatusOK || nextResp.StatusCode >= http.StatusMultipleChoices {
 					canRetryLeg401 := !*auth401Retried && (isContinuationLeg || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 					bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(nextResp)
