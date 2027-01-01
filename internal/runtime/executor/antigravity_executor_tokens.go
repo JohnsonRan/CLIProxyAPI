@@ -51,14 +51,15 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	selection := prepared.model
 	doc := ojson.NewDoc(prepared.translated)
 	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
-	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+	if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 		return cliproxyexecutor.Response{}, errThinking
 	}
 	e.obfuscateSensitiveWordsDoc(doc)
 	helps.PrepareAntigravityClaudeStructuredOutputDoc(selection.ID, doc)
 	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+	antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(selection.ID, doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 	changedReplay, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 	if errReplay != nil {
 		return cliproxyexecutor.Response{}, errReplay
@@ -142,6 +143,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -168,6 +170,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	)
 	for {
 		attemptReq := httpReq
+		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 		var errDo error
 		httpResp, errDo = helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(attemptReq)
 		if errDo != nil {
