@@ -973,7 +973,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 	})
 
 	t.Run("codex user agent normalizes specified fields", func(t *testing.T) {
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0 (Mac OS 26.5.2; arm64)"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0 (Mac OS 26.5.2; arm64)"}}
 		out := NormalizeCodexToolIntegerTypes(input, headers)
 
 		toolMap := make(map[string]ojson.Result)
@@ -1035,7 +1035,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(dupInput, headers)
 		arr := ojson.GetBytes(out, "tools.0.parameters.properties.duration_ms.type").Array()
 		if len(arr) != 2 || arr[0].String() != "integer" || arr[1].String() != "null" {
@@ -1058,7 +1058,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(claudeInput, headers)
 		if got := ojson.GetBytes(out, "tools.0.input_schema.properties.yield_time_ms.type").String(); got != "integer" {
 			t.Errorf("claude tool yield_time_ms type = %q, want integer", got)
@@ -1114,7 +1114,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(schemaInput, headers)
 		if !ojson.GetBytes(out, "tools.0.parameters.properties.regex_field.pattern").Exists() {
 			t.Errorf("NormalizeCodexToolIntegerTypes should not strip pattern")
@@ -1180,7 +1180,7 @@ func TestNormalizeCodexToolIntegerTypes_CodexClientToolFieldTypes(t *testing.T) 
 				}
 			]
 		}`)
-		headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+		headers := http.Header{"User-Agent": []string{"codex-tui/0.180.0"}}
 		out := NormalizeCodexToolIntegerTypes(mcpInput, headers)
 		toolMap := make(map[string]ojson.Result)
 		for _, tool := range ojson.GetBytes(out, "tools").Array() {
@@ -1417,6 +1417,64 @@ func TestNormalizeCodexToolSchemas_StripsOutOfRangeInt64Bounds(t *testing.T) {
 	}
 
 	// Idempotence check.
+	outAgain := NormalizeCodexToolSchemas(out)
+	if string(outAgain) != string(out) {
+		t.Errorf("expected NormalizeCodexToolSchemas to be idempotent")
+	}
+}
+
+func TestNormalizeCodexToolSchemas_StripsUniqueItems(t *testing.T) {
+	input := []byte(`{
+		"model": "gpt-6.2-astra",
+		"tools": [{
+			"type": "function",
+			"name": "ask_user",
+			"description": "Ask the user a structured question.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"question": {"type": "string"},
+					"options": {
+						"type": "array",
+						"items": {"type": "string"},
+						"uniqueItems": true
+					},
+					"uniqueItems": {
+						"type": "boolean"
+					},
+					"user_data": {
+						"type": "object",
+						"default": {"uniqueItems": true},
+						"enum": [{"uniqueItems": false}]
+					}
+				},
+				"required": ["question"]
+			}
+		}]
+	}`)
+
+	out := NormalizeCodexToolSchemas(input)
+	params := ojson.GetBytes(out, "tools.0.parameters")
+
+	if params.Get("properties.options.uniqueItems").Exists() {
+		t.Errorf("expected properties.options.uniqueItems to be removed, got %s", params.Get("properties.options").Raw)
+	}
+	if got := params.Get("properties.options.type").String(); got != "array" {
+		t.Errorf("expected properties.options.type == 'array', got %q", got)
+	}
+	if got := params.Get("properties.options.items.type").String(); got != "string" {
+		t.Errorf("expected properties.options.items.type == 'string', got %q", got)
+	}
+	if got := params.Get("properties.uniqueItems.type").String(); got != "boolean" {
+		t.Errorf("expected literal property 'uniqueItems' preserved, got %q", got)
+	}
+	if params.Get("properties.user_data.default.uniqueItems").Type != ojson.True {
+		t.Errorf("expected user_data.default.uniqueItems preserved, got %s", params.Get("properties.user_data.default").Raw)
+	}
+	if params.Get("properties.user_data.enum.0.uniqueItems").Type != ojson.False {
+		t.Errorf("expected user_data.enum.0.uniqueItems preserved, got %s", params.Get("properties.user_data.enum").Raw)
+	}
+
 	outAgain := NormalizeCodexToolSchemas(out)
 	if string(outAgain) != string(out) {
 		t.Errorf("expected NormalizeCodexToolSchemas to be idempotent")

@@ -37,35 +37,45 @@ const attemptMaxIdleTime = 2 * time.Hour
 
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
-	cfg                     *config.Config
-	configFilePath          string
-	mu                      sync.Mutex
-	authStatusMu            sync.Mutex
-	reloadMu                sync.Mutex
-	reloadGeneration        uint64
-	appliedReloadGeneration uint64
-	attemptsMu              sync.Mutex
-	failedAttempts          map[string]*attemptInfo // keyed by client IP
-	authManager             *coreauth.Manager
-	tokenStore              coreauth.Store
-	localPassword           string
-	allowRemoteOverride     bool
-	envSecret               string
-	logDir                  string
-	postAuthHook            coreauth.PostAuthHook
-	postAuthPersistHook     coreauth.PostAuthHook
-	pluginHost              *pluginhost.Host
-	configReloadHook        func(context.Context, *config.Config)
-	pluginStoreRegistryURL  string
-	pluginStoreHTTPClient   pluginstore.HTTPDoer
-	pluginStoreRateLimiter  *pluginstore.GitHubRateLimiter
-	pluginReleases          pluginReleaseCache
-	authCache               managementAuthCache
-	siwcOAuthFactory        func(*config.Config, string) siwcOAuthService
-	siwcCommitMu            sync.Mutex
-	v8AuthUploadMu          sync.Mutex
-	pluginLoginSaveMu       sync.Mutex
+	cfg                            *config.Config
+	configFilePath                 string
+	mu                             sync.Mutex
+	authStatusMu                   sync.Mutex
+	reloadMu                       sync.Mutex
+	reloadGeneration               uint64
+	appliedReloadGeneration        uint64
+	attemptsMu                     sync.Mutex
+	failedAttempts                 map[string]*attemptInfo // keyed by client IP
+	authManager                    *coreauth.Manager
+	tokenStore                     coreauth.Store
+	localPassword                  string
+	allowRemoteOverride            bool
+	envSecret                      string
+	logDir                         string
+	postAuthHook                   coreauth.PostAuthHook
+	postAuthPersistHook            coreauth.PostAuthHook
+	pluginHost                     *pluginhost.Host
+	configReloadHook               func(context.Context, *config.Config)
+	pluginModelRefreshHook         PluginModelRefreshFunc
+	enabledPluginsModelRefreshHook EnabledPluginsModelRefreshFunc
+	pluginStoreRegistryURL         string
+	pluginStoreHTTPClient          pluginstore.HTTPDoer
+	pluginStoreRateLimiter         *pluginstore.GitHubRateLimiter
+	pluginReleases                 pluginReleaseCache
+	authCache                      managementAuthCache
+	siwcOAuthFactory               func(*config.Config, string) siwcOAuthService
+	siwcCommitMu                   sync.Mutex
+	v8AuthUploadMu                 sync.Mutex
+	pluginLoginSaveMu              sync.Mutex
 }
+
+// PluginModelRefreshFunc refreshes model registrations for one plugin without
+// mutating config.yaml, restarting plugin processes, or forcing OAuth refreshes.
+type PluginModelRefreshFunc func(ctx context.Context, pluginID string) (pluginhost.PluginModelRefreshResult, error)
+
+// EnabledPluginsModelRefreshFunc refreshes model registrations for all enabled,
+// non-fused plugins.
+type EnabledPluginsModelRefreshFunc func(ctx context.Context) ([]pluginhost.PluginModelRefreshResult, error)
 
 type configReloadSnapshot struct {
 	cfg        *config.Config
@@ -205,7 +215,7 @@ func (h *Handler) isStaleConfigFileSnapshotLocked(cfg *config.Config) bool {
 	if cfg == nil || cfg.SourceHash == "" || h.configFilePath == "" {
 		return false
 	}
-	data, errRead := os.ReadFile(h.configFilePath)
+	data, errRead := config.ReadConfigFile(h.configFilePath)
 	if errRead != nil {
 		return false
 	}
@@ -243,6 +253,26 @@ func (h *Handler) SetConfigReloadHook(hook func(context.Context, *config.Config)
 	}
 	h.mu.Lock()
 	h.configReloadHook = hook
+	h.mu.Unlock()
+}
+
+// SetPluginModelRefreshHook updates the callback used to refresh one plugin's models.
+func (h *Handler) SetPluginModelRefreshHook(hook PluginModelRefreshFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.pluginModelRefreshHook = hook
+	h.mu.Unlock()
+}
+
+// SetEnabledPluginsModelRefreshHook updates the callback used to refresh enabled plugins' models.
+func (h *Handler) SetEnabledPluginsModelRefreshHook(hook EnabledPluginsModelRefreshFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.enabledPluginsModelRefreshHook = hook
 	h.mu.Unlock()
 }
 
@@ -372,39 +402,58 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 			provided = c.GetHeader("X-Management-Key")
 		}
 
-		allowed, statusCode, errMsg := h.AuthenticateManagementKey(clientIP, localClient, provided)
+		snapshot := h.managementAuthSnapshot()
+		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
 		if !allowed {
 			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
 			return
 		}
+		if c.Request.Method != http.MethodOptions {
+			setHeader := func(id string) { c.Header(ServerIDHeader, id) }
+			setHeader(snapshot.serverID)
+			c.Set(managementIdentityKey, managementIdentity{id: snapshot.serverID, setHeader: setHeader})
+		}
 		c.Next()
+	}
+}
+
+type managementAuthConfig struct {
+	allowRemote bool
+	secretHash  string
+	serverID    string
+}
+
+func (h *Handler) managementAuthSnapshot() managementAuthConfig {
+	if h == nil {
+		return managementAuthConfig{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg == nil {
+		return managementAuthConfig{}
+	}
+	return managementAuthConfig{
+		allowRemote: h.cfg.RemoteManagement.AllowRemote,
+		secretHash:  h.cfg.RemoteManagement.SecretKey,
+		serverID:    h.cfg.ServerID,
 	}
 }
 
 // AuthenticateManagementKey verifies the provided management key for the given client.
 // It mirrors the behaviour of Middleware() so non-HTTP callers can reuse the same logic.
 func (h *Handler) AuthenticateManagementKey(clientIP string, localClient bool, provided string) (bool, int, string) {
+	return h.authenticateManagementKey(h.managementAuthSnapshot(), clientIP, localClient, provided)
+}
+
+func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP string, localClient bool, provided string) (bool, int, string) {
 	const maxFailures = 5
 	const banDuration = 30 * time.Minute
 
 	if h == nil {
 		return false, http.StatusForbidden, "remote management disabled"
 	}
-
-	h.mu.Lock()
-	cfg := h.cfg
-	var (
-		allowRemote bool
-		secretHash  string
-	)
-	if cfg != nil {
-		allowRemote = cfg.RemoteManagement.AllowRemote
-		secretHash = cfg.RemoteManagement.SecretKey
-	}
-	h.mu.Unlock()
-	if h.allowRemoteOverride {
-		allowRemote = true
-	}
+	allowRemote := cfg.allowRemote || h.allowRemoteOverride
+	secretHash := cfg.secretHash
 	envSecret := h.envSecret
 
 	now := time.Now()

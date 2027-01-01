@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -32,6 +33,8 @@ var pluginHostHasAuthModelProvider = func(host *pluginhost.Host, provider string
 
 type openAICompatibilityRegistrationEntry struct {
 	providerKey string
+	compatName  string
+	baseURL     string
 	models      []*ModelInfo
 }
 
@@ -65,6 +68,8 @@ func newOpenAICompatibilityRegistrationCacheForConfig(cfg *config.Config) *openA
 		}
 		entry := &openAICompatibilityRegistrationEntry{
 			providerKey: util.OpenAICompatibleProviderKey(providerName),
+			compatName:  compatName,
+			baseURL:     strings.TrimSpace(compat.BaseURL),
 			models:      buildOpenAICompatibilityConfigModels(compat),
 		}
 		cache.byIndex[i] = entry
@@ -84,12 +89,21 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 	}
 	if auth != nil && auth.AuthSourceKind() == coreauth.AuthSourceConfig && auth.Attributes != nil {
 		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex])); errIndex == nil {
-			entry, ok := c.byIndex[index]
-			return entry, ok
+			if entry, ok := c.byIndex[index]; ok && coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
+				return entry, true
+			}
 		}
 	}
 	entry, ok := c.byName[strings.ToLower(strings.TrimSpace(compatName))]
-	return entry, ok
+	if !ok || entry == nil {
+		return nil, false
+	}
+	if auth != nil && auth.Attributes != nil {
+		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
+			return nil, false
+		}
+	}
+	return entry, true
 }
 
 func (s *Service) hasNativeOpenAICompatExecutorConfig(a *coreauth.Auth, providerKey string, cfg *config.Config) bool {
@@ -288,6 +302,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"claude",
 		constant.Gemini,
 		constant.GeminiInteractions,
+		constant.GoogleUltra,
 		"vertex",
 		"aistudio",
 		"antigravity",
@@ -295,6 +310,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"kimi-ai",
 		"kimi.ai",
 		"xai",
+		"copilot",
 		"devin",
 		"meta",
 		"openai-compatibility",
@@ -374,6 +390,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewGeminiExecutor(cfg))
 	case constant.GeminiInteractions:
 		s.registerExecutor(executor.NewGeminiInteractionsExecutor(cfg))
+	case constant.GoogleUltra:
+		s.registerExecutor(executor.NewGoogleUltraExecutor(cfg))
 	case "vertex":
 		s.registerExecutor(executor.NewGeminiVertexExecutor(cfg))
 	case "aistudio":
@@ -404,6 +422,14 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 			}
 		}
 		s.registerExecutor(executor.NewXAIAutoExecutor(cfg))
+	case "copilot":
+		if existing, found := s.ownedExecutor("copilot"); found {
+			if previous, ok := existing.(*executor.CopilotExecutor); ok {
+				s.registerExecutor(previous.WithConfig(cfg))
+				return
+			}
+		}
+		s.registerExecutor(executor.NewCopilotExecutor(cfg))
 	case "devin":
 		s.registerExecutor(executor.NewDevinExecutor(cfg))
 	case "meta":
@@ -531,23 +557,11 @@ func shouldUpgradeOpenAICompatToPluginRefresh(existing, next coreauth.ProviderEx
 	return bareOpenAICompat
 }
 
-// registerResolvedModelsForAuthFenced publishes models only if fence still
-// matches inherited global exclusions and the current auth snapshot, and the
-// registry epoch has not advanced. A superseded registration must not
-// overwrite or remove a newer one. The returned value is false only when
-// the fence rejected the publication; true also covers no-op inputs, so
-// it never by itself proves models were published. Callers that drive a
-// completion pass use false to reconcile the latest auth instead of
-// losing the registration.
-func (s *Service) registerResolvedModelsForAuthFenced(a *coreauth.Auth, fence modelRegistrationFence, providerKey string, models []*ModelInfo) bool {
-	if a == nil || a.ID == "" {
-		return true
+func normalizeModelsForRegistration(models []*ModelInfo) []*ModelInfo {
+	if len(models) == 0 {
+		return nil
 	}
-	providerKey = strings.ToLower(strings.TrimSpace(providerKey))
-	if providerKey == "" {
-		return s.unregisterModelsForAuthFenced(a, fence)
-	}
-	normalizedModels := make([]*ModelInfo, 0, len(models))
+	normalized := make([]*ModelInfo, 0, len(models))
 	for _, model := range models {
 		if model == nil {
 			continue
@@ -558,12 +572,37 @@ func (s *Service) registerResolvedModelsForAuthFenced(a *coreauth.Auth, fence mo
 		}
 		clone := *model
 		clone.ID = modelID
-		normalizedModels = append(normalizedModels, &clone)
+		normalized = append(normalized, &clone)
 	}
-	if len(normalizedModels) == 0 {
+	return normalized
+}
+
+// registerResolvedModelsForAuthFenced publishes models only if fence still
+// matches inherited global exclusions and the current auth snapshot, and the
+// registry epoch has not advanced. A superseded registration must not
+// overwrite or remove a newer one. The returned value is false only when
+// the fence rejected the publication; true also covers no-op inputs, so
+// it never by itself proves models were published. Callers that drive a
+// completion pass use false to reconcile the latest auth instead of
+// losing the registration.
+func (s *Service) registerResolvedModelsForAuthFenced(a *coreauth.Auth, fence modelRegistrationFence, providerKey string, models []*ModelInfo) bool {
+	return s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, models, nil)
+}
+
+func (s *Service) registerResolvedModelsWithCandidatesForAuthFenced(a *coreauth.Auth, fence modelRegistrationFence, providerKey string, models, candidates []*ModelInfo) bool {
+	if a == nil || a.ID == "" {
+		return true
+	}
+	providerKey = strings.ToLower(strings.TrimSpace(providerKey))
+	if providerKey == "" {
 		return s.unregisterModelsForAuthFenced(a, fence)
 	}
-	if !fence.publishModels(s, a.ID, providerKey, normalizedModels) {
+	normalizedModels := normalizeModelsForRegistration(models)
+	normalizedCandidates := normalizeModelsForRegistration(candidates)
+	if len(normalizedModels) == 0 && len(normalizedCandidates) == 0 {
+		return s.unregisterModelsForAuthFenced(a, fence)
+	}
+	if !fence.publishModelsWithCandidates(s, a.ID, providerKey, normalizedModels, normalizedCandidates) {
 		log.WithFields(log.Fields{"auth_id": a.ID, "provider": providerKey, "models": len(normalizedModels)}).Warnf("model registration for auth %s was superseded during computation; discarded the stale publication instead of overwriting the latest auth state", a.ID)
 		return false
 	}
@@ -596,12 +635,15 @@ func (s *Service) pluginModelsForProvider(providerKey string) []*ModelInfo {
 // Callers filter native models before applying OAuth aliases, so plugin models are filtered
 // here by their original IDs instead of re-filtering the merged list by alias names.
 func (s *Service) appendPluginModels(providerKey string, models []*ModelInfo, excluded []string) []*ModelInfo {
-	pluginModels := applyExcludedModels(s.pluginModelsForProvider(providerKey), excluded)
-	if len(pluginModels) == 0 {
+	return appendDistinctModels(models, publication.ApplyExcludedModels(s.pluginModelsForProvider(providerKey), excluded))
+}
+
+func appendDistinctModels(models, additional []*ModelInfo) []*ModelInfo {
+	if len(additional) == 0 {
 		return models
 	}
-	out := make([]*ModelInfo, 0, len(models)+len(pluginModels))
-	seen := make(map[string]struct{}, len(models)+len(pluginModels))
+	out := make([]*ModelInfo, 0, len(models)+len(additional))
+	seen := make(map[string]struct{}, len(models)+len(additional))
 	for _, model := range models {
 		if model == nil {
 			continue
@@ -612,7 +654,7 @@ func (s *Service) appendPluginModels(providerKey string, models []*ModelInfo, ex
 		}
 		out = append(out, model)
 	}
-	for _, model := range pluginModels {
+	for _, model := range additional {
 		if model == nil {
 			continue
 		}
@@ -645,22 +687,37 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfig(ctx context.Context, 
 // never by itself proves models were published. A handled-but-rejected
 // result means the computation was superseded and the latest auth must be
 // reconciled by the completion pass (issue #6718).
+type authModelRegistrationOptions struct {
+	allowPluginModelsForID string
+	forbidPluginModels     bool
+}
+
 func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Context, cfg *config.Config, a *coreauth.Auth, fence modelRegistrationFence, provider, authKind string, excluded []string) (bool, bool) {
-	if s == nil || s.pluginHost == nil || a == nil {
-		return false, true
+	handled, published, _ := s.tryRegisterPluginModelsForAuthWithConfigFencedOutcome(ctx, cfg, a, fence, provider, authKind, excluded, authModelRegistrationOptions{})
+	return handled, published
+}
+
+func (s *Service) tryRegisterPluginModelsForAuthWithConfigFencedOutcome(ctx context.Context, cfg *config.Config, a *coreauth.Auth, fence modelRegistrationFence, provider, authKind string, excluded []string, opts authModelRegistrationOptions) (bool, bool, error) {
+	if s == nil || s.pluginHost == nil || a == nil || opts.forbidPluginModels {
+		return false, true, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return true, true
+		return true, true, ctx.Err()
 	}
-	result := s.pluginHost.ModelsForAuth(ctx, a)
+	var result pluginhost.AuthModelResult
+	if opts.allowPluginModelsForID != "" {
+		result = s.pluginHost.ModelsForAuthForPlugin(ctx, opts.allowPluginModelsForID, a)
+	} else {
+		result = s.pluginHost.ModelsForAuth(ctx, a)
+	}
 	if ctx != nil && ctx.Err() != nil {
-		return true, true
+		return true, true, ctx.Err()
 	}
 	if !result.Handled {
-		return false, true
+		return false, true, nil
 	}
 	if result.Err != nil {
-		return true, true
+		return true, true, result.Err
 	}
 	if s.coreManager != nil && strings.EqualFold(a.Provider, "antigravity") && !s.antigravityHomeEnabled() {
 		defer s.coreManager.ReconcileRegistryModelStates(ctx, a.ID)
@@ -694,7 +751,7 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 			// completion pass to re-invoke the plugin against the same
 			// failing input.
 			log.WithFields(log.Fields{"auth_id": a.ID, "provider": providerKey}).Warnf("plugin model registration for auth %s failed to commit its auth update: %v", a.ID, errUpdate)
-			return true, true
+			return true, true, errUpdate
 		}
 		if committed && updated != nil {
 			activeAuth = updated.Clone()
@@ -704,8 +761,13 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 			// before its auth update could commit. Its models belong to
 			// that old identity and must not be laundered into the new one.
 			log.WithFields(log.Fields{"auth_id": a.ID, "provider": providerKey}).Warnf("plugin model registration for auth %s was superseded before its auth update could commit; discarded the stale plugin result", a.ID)
-			return true, false
+			return true, false, nil
 		}
+	}
+	if result.Auth != nil && s.coreManager == nil && (result.Auth.Disabled || result.Auth.Status == coreauth.StatusDisabled) {
+		activeAuth = a.Clone()
+		activeAuth.Disabled = true
+		activeAuth.Status = coreauth.StatusDisabled
 	}
 	if activeAuth == nil {
 		activeAuth = a
@@ -730,9 +792,17 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return true, true
+		return true, true, ctx.Err()
 	}
-	models := applyExcludedModels(result.Models, activeExcluded)
+	models := result.Models
+	if _, _, compat := openAICompatInfoFromAuth(activeAuth); providerKey == "copilot" && !compat {
+		models = s.copilotPublicPluginModels(activeAuth, models)
+	}
+	var candidates []*ModelInfo
+	if !strings.EqualFold(strings.TrimSpace(activeAuthKind), coreauth.AuthKindAPIKey) {
+		candidates = normalizeModelsForRegistration(models)
+	}
+	models = publication.ApplyExcludedModels(models, activeExcluded)
 	models = applyOAuthModelAliasForAuth(cfg, providerKey, activeAuthKind, activeAuth.Attributes, models)
 	publicationFence := fence
 	if pluginAuthCommitted {
@@ -745,9 +815,15 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	}
 	publicationFence.exclusionProvider = providerKey
 	publicationFence.fallbackExclusionProvider = fallbackExclusionProvider
+	if activeAuth.Disabled || activeAuth.Status == coreauth.StatusDisabled {
+		return true, s.unregisterModelsForAuthFenced(activeAuth, publicationFence), nil
+	}
 	if len(models) > 0 {
 		models = applyOAuthSettingsForAuth(cfg, providerKey, activeAuthKind, models)
-		return true, s.registerResolvedModelsForAuthFenced(activeAuth, publicationFence, providerKey, applyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix))
+		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, publication.ApplyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates), nil
 	}
-	return true, s.unregisterModelsForAuthFenced(activeAuth, publicationFence)
+	if len(candidates) > 0 {
+		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, nil, candidates), nil
+	}
+	return true, s.unregisterModelsForAuthFenced(activeAuth, publicationFence), nil
 }

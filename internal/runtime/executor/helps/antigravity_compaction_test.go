@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -244,6 +245,75 @@ func TestExtractAntigravitySummaryText_ReasoningBeforeMessage(t *testing.T) {
 	}
 }
 
+func TestExtractAntigravitySummaryText_ResponseCandidatesFallback(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "null response.candidates falls back to top-level candidates",
+			payload: `{
+				"response": {"candidates": null},
+				"candidates": [
+					{"content": {"parts": [{"thought": true, "text": "internal"}, {"text": "Top-level summary."}]}}
+				]
+			}`,
+			want: "Top-level summary.",
+		},
+		{
+			name: "non-array response.candidates falls back to top-level candidates",
+			payload: `{
+				"response": {"candidates": {}},
+				"candidates": [
+					{"content": {"parts": [{"text": "Fallback from object."}]}}
+				]
+			}`,
+			want: "Fallback from object.",
+		},
+		{
+			name: "response.candidates array takes precedence over top-level candidates",
+			payload: `{
+				"response": {"candidates": [{"content": {"parts": [{"text": "Nested summary."}]}}]},
+				"candidates": [{"content": {"parts": [{"text": "Top-level summary."}]}}]
+			}`,
+			want: "Nested summary.",
+		},
+		{
+			name:    "null response.candidates without top-level candidates errors",
+			payload: `{"response": {"candidates": null}}`,
+			wantErr: true,
+		},
+		{
+			name: "explicit empty response.candidates array does not fall back",
+			payload: `{
+				"response": {"candidates": []},
+				"candidates": [{"content": {"parts": [{"text": "Top-level summary."}]}}]
+			}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if tc.wantErr {
+				if errExtract == nil {
+					t.Fatalf("expected error, got summary %q", got)
+				}
+				return
+			}
+			if errExtract != nil {
+				t.Fatalf("ExtractAntigravitySummaryText failed: %v", errExtract)
+			}
+			if got != tc.want {
+				t.Fatalf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildAntigravityCompactionResponseAndChunks_ValidJSON(t *testing.T) {
 	respJSON := BuildAntigravityCompactionResponse("gemini-3.7-flash", "cpa-ag-compact-v1:abc", 10, 20, 30)
 	if !json.Valid(respJSON) {
@@ -371,5 +441,177 @@ func TestExpandRecognizedResponsesCompactionCapsules_PreservesForeign(t *testing
 	badOpts := cliproxyexecutor.Options{}
 	if errBad := ExpandRecognizedResponsesCompactionCapsules(&badReq, &badOpts); errBad == nil {
 		t.Fatal("expected error for corrupted CPA compaction capsule, got nil")
+	}
+}
+
+func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) {
+	seen := make(map[string]bool)
+	check := func(id string) {
+		t.Helper()
+		if id == "" || seen[id] {
+			t.Fatalf("missing or duplicate compaction ID: %q", id)
+		}
+		seen[id] = true
+	}
+	for range 32 {
+		response := ojson.ParseBytes(BuildAntigravityCompactionResponse("model", "capsule", 0, 0, 0))
+		check(response.Get("id").String())
+		check(response.Get("output.0.id").String())
+		frames := BuildAntigravityCompactionStreamChunks("model", "capsule", 0, 0, 0)
+		created := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[0], []byte("\n"), 3)[1])).Get("response.id").String()
+		added := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[2], []byte("\n"), 3)[1])).Get("item.id").String()
+		check(created)
+		check(added)
+		completed := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[4], []byte("\n"), 3)[1]))
+		if completed.Get("response.id").String() != created || completed.Get("response.output.0.id").String() != added {
+			t.Fatal("streamed compaction IDs changed before completion")
+		}
+	}
+}
+
+func TestExtractAntigravitySummaryText_RejectsWhitespaceOnly(t *testing.T) {
+	blankCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "responses_output_text_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\" \\n\\t \"}]}]}",
+		},
+		{
+			name:    "responses_string_content_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"  \\n  \"}]}",
+		},
+		{
+			name:    "responses_multipart_blank",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"   \"},{\"type\":\"text\",\"text\":\"\\n\\t\"}]}]}",
+		},
+		{
+			name:    "gemini_response_candidates_blank",
+			payload: "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" \\n \"}]}}]}}",
+		},
+		{
+			name:    "gemini_candidates_blank",
+			payload: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\\t\\r\\n\"}]}}]}",
+		},
+		{
+			name:    "claude_content_blank",
+			payload: "{\"content\":[{\"type\":\"text\",\"text\":\" \\n \"}]}",
+		},
+		{
+			name:    "openai_chat_blank",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\" \\t\\n \"}}]}",
+		},
+	}
+
+	for _, tc := range blankCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if errExtract == nil {
+				t.Fatalf("expected error for whitespace-only summary, got %q", got)
+			}
+		})
+	}
+
+	validResp := []byte("{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"   \"},{\"type\":\"output_text\",\"text\":\"Non-blank summary.\"}]}]}")
+	got, errValid := ExtractAntigravitySummaryText(validResp)
+	if errValid != nil {
+		t.Fatalf("ExtractAntigravitySummaryText(valid) error = %v", errValid)
+	}
+	if got != "   \nNon-blank summary." {
+		t.Fatalf("summary = %q, want %q", got, "   \nNon-blank summary.")
+	}
+}
+
+func TestValidateResponsesCompactionSummaryStatus_RejectsNonSummaryItems(t *testing.T) {
+	rejected := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "function_call_only",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}",
+		},
+		{
+			name:    "message_and_function_call",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Let me check.\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}",
+		},
+		{
+			name:    "wrapped_response_output_function_call",
+			payload: "{\"status\":\"completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"apply_patch\",\"input\":\"\"}]}}",
+		},
+		{
+			name:    "output_item_bool_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":false,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_numeric_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":123,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_object_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":{\"ok\":true},\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+		{
+			name:    "output_item_null_status",
+			payload: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":null,\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}",
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if errStatus := ValidateResponsesCompactionSummaryStatus([]byte(tc.payload)); errStatus == nil {
+				t.Fatalf("expected non-summary output item to fail validation")
+			}
+		})
+	}
+
+	valid := []byte("{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"status\":\"completed\"},{\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Summary.\"}]}]}")
+	if errStatus := ValidateResponsesCompactionSummaryStatus(valid); errStatus != nil {
+		t.Fatalf("ValidateResponsesCompactionSummaryStatus(valid) error = %v", errStatus)
+	}
+}
+
+func TestExtractAntigravitySummaryText_RejectsNonStringTextFields(t *testing.T) {
+	nonStringCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "responses_bool_text",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":false}]}]}",
+		},
+		{
+			name:    "responses_number_text",
+			payload: "{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":123}]}]}",
+		},
+		{
+			name:    "gemini_bool_text",
+			payload: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":true}]}}]}",
+		},
+		{
+			name:    "claude_bool_text",
+			payload: "{\"content\":[{\"type\":\"text\",\"text\":false}]}",
+		},
+		{
+			name:    "openai_chat_array_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}]}",
+		},
+		{
+			name:    "openai_chat_object_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":{\"nested\":\"x\"}}}]}",
+		},
+		{
+			name:    "openai_chat_bool_content",
+			payload: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":false}}]}",
+		},
+	}
+
+	for _, tc := range nonStringCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if errExtract == nil {
+				t.Fatalf("expected error for non-string text field, got %q", got)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/gemini"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -270,6 +271,43 @@ func TestApplyOAuthModelAlias_PreservesMetadataModelID(t *testing.T) {
 	}
 }
 
+func TestApplyModelPrefixes_PreservesExplicitPublishedNames(t *testing.T) {
+	for _, provider := range []string{"copilot", "devin"} {
+		t.Run(provider, func(t *testing.T) {
+			baseSource := provider + "/base"
+			explicitSource := provider + "/explicit"
+			models := []*ModelInfo{
+				{ID: "chat", SourceModelID: baseSource},
+				{ID: "team/chat", SourceModelID: explicitSource},
+			}
+			for _, tc := range []struct {
+				name  string
+				force bool
+				want  map[string]string
+			}{
+				{"optional", false, map[string]string{
+					"chat": baseSource, "team/chat": explicitSource, "team/team/chat": explicitSource,
+				}},
+				{"required", true, map[string]string{
+					"team/chat": baseSource, "team/team/chat": explicitSource,
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					published := publication.ApplyModelPrefixes(models, "team", tc.force)
+					if len(published) != len(tc.want) {
+						t.Fatalf("published %d routes, want %d", len(published), len(tc.want))
+					}
+					for _, model := range published {
+						if want := tc.want[model.ID]; model.SourceModelID != want {
+							t.Errorf("route %q source = %q, want %q", model.ID, model.SourceModelID, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestApplyModelPrefixes_PreservesMetadataModelID(t *testing.T) {
 	webSearch := true
 	models := []*ModelInfo{
@@ -277,7 +315,7 @@ func TestApplyModelPrefixes_PreservesMetadataModelID(t *testing.T) {
 		{ID: "codex-main", MetadataModelID: "gpt-6-astra", NativeCapabilities: &registry.NativeCapabilities{WebSearch: &webSearch}},
 	}
 
-	out := applyModelPrefixes(models, "1", false)
+	out := publication.ApplyModelPrefixes(models, "1", false)
 	if len(out) != 4 {
 		t.Fatalf("expected 4 models (2 unprefixed + 2 prefixed), got %d", len(out))
 	}
@@ -313,7 +351,7 @@ func TestApplyModelPrefixes_RewritesModelInfoNameForGeminiEndpoints(t *testing.T
 		{ID: "gemini-3.8-flash", Name: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"},
 	}
 
-	out := applyModelPrefixes(models, "gcp", false)
+	out := publication.ApplyModelPrefixes(models, "gcp", false)
 	if len(out) != 4 {
 		t.Fatalf("expected 4 models (2 unprefixed + 2 prefixed), got %d", len(out))
 	}
@@ -418,11 +456,67 @@ func TestApplyModelPrefixes_RewritesModelInfoNameForGeminiEndpoints(t *testing.T
 		t.Fatalf("GET /v1beta/models/gemini-4-argon status = %d, want 200 when force-model-prefix is false", unprefixedRec.Code)
 	}
 
-	forcedOut := applyModelPrefixes(models, "gcp", true)
+	forcedOut := publication.ApplyModelPrefixes(models, "gcp", true)
 	if len(forcedOut) != 2 {
 		t.Fatalf("expected 2 forced-prefix models, got %d", len(forcedOut))
 	}
 	if forcedOut[0].Name != "models/gcp/gemini-4-argon" {
 		t.Fatalf("forced gcp/gemini-4-argon Name = %q, want models/gcp/gemini-4-argon", forcedOut[0].Name)
 	}
+}
+
+func TestApplyOAuthModelAlias_CaseOnlyRenameAndFork(t *testing.T) {
+	t.Run("rename preserves case-only alias", func(t *testing.T) {
+		cfg := &config.Config{
+			OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				"opencode-go": {
+					{Name: "minimax-m3.1-flash", Alias: "MiniMax-M3.1-Flash", Fork: false},
+				},
+			},
+		}
+		models := []*ModelInfo{
+			{ID: "minimax-m3.1-flash", Name: "models/minimax-m3.1-flash", DisplayName: "MiniMax M3.1 Flash"},
+		}
+
+		out := applyOAuthModelAlias(cfg, "opencode-go", "oauth", models)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 model, got %d", len(out))
+		}
+		if out[0].ID != "MiniMax-M3.1-Flash" {
+			t.Fatalf("expected model id %q, got %q", "MiniMax-M3.1-Flash", out[0].ID)
+		}
+		if out[0].Name != "models/MiniMax-M3.1-Flash" {
+			t.Fatalf("expected model name %q, got %q", "models/MiniMax-M3.1-Flash", out[0].Name)
+		}
+		if out[0].MetadataModelID != "minimax-m3.1-flash" {
+			t.Fatalf("expected MetadataModelID %q, got %q", "minimax-m3.1-flash", out[0].MetadataModelID)
+		}
+	})
+
+	t.Run("fork keeps both original and case-only alias", func(t *testing.T) {
+		cfg := &config.Config{
+			OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				"opencode-go": {
+					{Name: "minimax-m3.1-flash", Alias: "MiniMax-M3.1-Flash", Fork: true},
+				},
+			},
+		}
+		models := []*ModelInfo{
+			{ID: "minimax-m3.1-flash", Name: "models/minimax-m3.1-flash", DisplayName: "MiniMax M3.1 Flash"},
+		}
+
+		out := applyOAuthModelAlias(cfg, "opencode-go", "oauth", models)
+		if len(out) != 2 {
+			t.Fatalf("expected 2 models, got %d", len(out))
+		}
+		if out[0].ID != "minimax-m3.1-flash" {
+			t.Fatalf("expected first model id %q, got %q", "minimax-m3.1-flash", out[0].ID)
+		}
+		if out[1].ID != "MiniMax-M3.1-Flash" {
+			t.Fatalf("expected second model id %q, got %q", "MiniMax-M3.1-Flash", out[1].ID)
+		}
+		if out[1].Name != "models/MiniMax-M3.1-Flash" {
+			t.Fatalf("expected second model name %q, got %q", "models/MiniMax-M3.1-Flash", out[1].Name)
+		}
+	})
 }
