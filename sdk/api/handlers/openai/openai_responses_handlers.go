@@ -82,6 +82,8 @@ type responsesSSEFramer struct {
 	droppedSeq           int64
 	writeErr             error
 	canComplete          func() bool
+	previousResponseID   string
+	onCompleted          func([]byte)
 }
 
 func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
@@ -429,6 +431,15 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 				payloadDoc = nil
 			}
 		}
+		if f.previousResponseID != "" {
+			prevField := ojson.GetBytesNoCopy(payload, "response.previous_response_id")
+			if !prevField.Exists() || prevField.Type == ojson.Null || strings.TrimSpace(prevField.String()) == "" {
+				if payloadDoc == nil {
+					payloadDoc = ojson.NewDoc(payload)
+				}
+				_ = payloadDoc.Set("response.previous_response_id", f.previousResponseID)
+			}
+		}
 	}
 	if f.droppedSeq > 0 {
 		if adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payload, f.droppedSeq); okShift {
@@ -438,8 +449,13 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 			_ = payloadDoc.Set("sequence_number", adjusted)
 		}
 	}
+	finalPayload := payload
 	if payloadDoc != nil {
-		frame = responsesSSEFrameWithData(frame, payloadDoc.Bytes())
+		finalPayload = payloadDoc.Bytes()
+		frame = responsesSSEFrameWithData(frame, finalPayload)
+	}
+	if eventType == "response.completed" && f.onCompleted != nil {
+		f.onCompleted(finalPayload)
 	}
 	if responsesSSETerminalEvent(streamEvent) && !responsesSSETerminalEvent(eventType) {
 		return responsesSSEFrameWithEvent(frame, eventType)
@@ -1172,6 +1188,11 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
 		return
 	}
 	rawJSON = h.prepareCodexRequestPayload(c, rawJSON)
+	rawJSON, errMsg := h.prepareHTTPResponsesIncrementalRequest(c, rawJSON)
+	if errMsg != nil {
+		h.WriteErrorResponse(c, errMsg)
+		return
+	}
 
 	// Check if the client requested a streaming response.
 	streamResult := ojson.GetBytesNoCopy(rawJSON, "stream")
@@ -1246,6 +1267,8 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	var selectedAuthID string
+	cliCtx = h.enrichHTTPIncrementalContext(c, cliCtx, &selectedAuthID)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
@@ -1255,6 +1278,7 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 		cliCancel(errMsg.Error)
 		return
 	}
+	resp = h.finalizeHTTPNonStreamIncrementalResponse(c, rawJSON, resp, selectedAuthID)
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(resp)
 	cliCancel()
@@ -1285,6 +1309,8 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
 	defer finishDelivery(context.Canceled)
 	cliCtx, cancelExecution := h.GetContextWithCancel(h, c, deliveryCtx)
+	var selectedAuthID string
+	cliCtx = h.enrichHTTPIncrementalContext(c, cliCtx, &selectedAuthID)
 	cliCancel := func(err error) {
 		finishDelivery(err)
 		cancelExecution(err)
@@ -1335,7 +1361,19 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	if isCodexClient {
 		failureEvent = "response.failed"
 	}
-	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
+	// Resolve the owner on the handler goroutine; the completion callback may outlive c.
+	stateOwner := responsesHTTPStateOwner(c)
+	// Capture only the canonical continuation snapshot, not the original request buffer.
+	requestSnapshot := canonicalHTTPIncrementalRequestSnapshot(rawJSON)
+	framer := &responsesSSEFramer{
+		failureEvent:       failureEvent,
+		isCodexClient:      isCodexClient,
+		canComplete:        func() bool { return usage.StreamDeliverySupported(cliCtx) },
+		previousResponseID: httpIncrementalPreviousResponseIDFromContext(c),
+		onCompleted: func(completedPayload []byte) {
+			h.recordHTTPStreamIncrementalCompleted(stateOwner, requestSnapshot, completedPayload, selectedAuthID)
+		},
+	}
 	var initialOutput bytes.Buffer
 
 	// Peek at the first complete SSE data frame.

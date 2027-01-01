@@ -22,7 +22,7 @@ import (
 func (e *CodexWebsocketsExecutor) prepareSessionInstructions(ctx context.Context, doc *ojson.Doc, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, sess *codexWebsocketSession, wsURL string, useSIWC bool) (helps.CodexInstructionTurn, error) {
 	// A fresh HTTP-to-WS connection cannot resume a previous socket's response.
 	// Match HTTP cleanup before payload rules so explicit overrides still win.
-	if sess != nil && sess.ephemeral && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
+	if sess != nil && sess.ephemeral && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPBridgeEnabled(auth, e.cfg) {
 		_ = doc.Delete("previous_response_id")
 	}
 	if sess == nil || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {

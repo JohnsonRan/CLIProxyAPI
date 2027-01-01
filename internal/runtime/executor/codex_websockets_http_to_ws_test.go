@@ -88,7 +88,9 @@ func TestCodexAutoExecutorOAuthHTTPToWebsockets(t *testing.T) {
 	}{
 		{"default", `{"type":"codex","access_token":"test"}`, false, false},
 		{"http_only", `{"type":"codex","access_token":"test","http_to_websockets":true}`, true, false},
-		{"ws_only", `{"type":"codex","access_token":"test","websockets":true,"http_to_websockets":false}`, false, true},
+		// Downstream: "websockets" also bridges HTTP clients; a false
+		// http_to_websockets does not disable that bridge.
+		{"ws_only", `{"type":"codex","access_token":"test","websockets":true,"http_to_websockets":false}`, true, true},
 		{"both", `{"type":"codex","access_token":"test","websockets":true,"http_to_websockets":true,"use_siwc":true,"siwc":{"access_token":"test"}}`, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,13 +116,15 @@ func TestCodexAutoExecutorHTTPToWebsocketsDefaultKeepsHTTP(t *testing.T) {
 	}, 0, nil)
 
 	exec := NewCodexAutoExecutor(&config.Config{})
+	// Downstream: "websockets" also bridges HTTP clients
+	// (TestCodexHTTPBridgeRouting), so only a credential without any transport
+	// flag keeps HTTP clients on HTTP.
 	auth := &cliproxyauth.Auth{
-		ID:       "codex-ws-only",
+		ID:       "codex-default",
 		Provider: "codex",
 		Attributes: map[string]string{
-			"api_key":    "test-key",
-			"base_url":   srv.URL,
-			"websockets": "true",
+			"api_key":  "test-key",
+			"base_url": srv.URL,
 		},
 	}
 	req := cliproxyexecutor.Request{
