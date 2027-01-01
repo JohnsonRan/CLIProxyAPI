@@ -270,7 +270,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 					return false
 				}
 				isCompatAuth = true
-				ms := buildOpenAICompatibilityConfigModels(compat)
+				ms := s.compatModelsWithDiscovery(ctx, cfg, compat)
 				if providerKey == "" {
 					providerKey = "openai-compatibility"
 				}

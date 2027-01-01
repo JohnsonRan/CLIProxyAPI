@@ -402,7 +402,7 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 		return PluginModelRefreshResult{}, errCtx
 	}
 
-	compatCache := s.newOpenAICompatibilityRegistrationCache()
+	compatCache := s.newOpenAICompatibilityRegistrationCache(registrationCtx)
 	for _, latest := range s.coreManager.List() {
 		isAuthModel, isCleanup, isStaticAppend, isPeerStaticAppend := matchesPluginAuth(latest)
 		if !isAuthModel && !isCleanup && !isStaticAppend && !isPeerStaticAppend {
@@ -570,7 +570,7 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 			if errCtx := registrationCtx.Err(); errCtx != nil {
 				return PluginModelRefreshResult{}, errCtx
 			}
-			postCompatCache := s.newOpenAICompatibilityRegistrationCache()
+			postCompatCache := s.newOpenAICompatibilityRegistrationCache(registrationCtx)
 			for _, latest := range s.coreManager.List() {
 				isOwn, isPeer := matchesPostReArb(latest)
 				if !isOwn && !isPeer {
