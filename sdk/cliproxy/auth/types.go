@@ -11,10 +11,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -22,6 +26,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -166,7 +171,21 @@ type Auth struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq          uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when auth-level availability recovered (re-enable, cooldown
+	// clear, grant/auth recovery, or recovery success). Late failures stamped
+	// at or below it predated recovery and must not re-disable the credential.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when auth-level quota was reset or restored (ResetQuota, operator
+	// verify release, Devin early restoration, or expired credential_quota).
+	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
 	quotaForceCooldownUntil      time.Time `json:"-"`
 	credQuotaForceUntil          time.Time `json:"-"`
@@ -176,6 +195,9 @@ type Auth struct {
 	nonAuthCredentialLastError   *Error    `json:"-"`
 	nonAuthCredentialRebindUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil        time.Time `json:"-"`
+	transientNotFoundUntil       time.Time `json:"-"`
+	nonTransientNotFoundUntil    time.Time `json:"-"`
+	nonTransientNotFoundError    *Error    `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
@@ -186,6 +208,19 @@ type Auth struct {
 	// unversioned file snapshots.
 	fileSnapshotPath   string `json:"-"`
 	fileSnapshotDigest string `json:"-"`
+	// codexOuterBaseline records the outer Codex token identity digest observed
+	// when this Auth was loaded from or persisted to a token store.
+	codexOuterBaseline string `json:"-"`
+}
+
+// RecordCodexOuterBaseline captures the current outer Codex credential version
+// digest so subsequent direct SDK store saves can distinguish metadata-only
+// edits from explicit outer token edits and protect bare access-token rotations.
+func (a *Auth) RecordCodexOuterBaseline() {
+	if a == nil || !IsCodexAuthRecord(a) {
+		return
+	}
+	a.codexOuterBaseline = codex.OuterCredentialVersionDigest(a.Metadata)
 }
 
 var readAuthSnapshotFileFunc = os.ReadFile
@@ -424,13 +459,32 @@ type ModelState struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq             uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when this model's availability recovered. Late failures stamped
+	// at or below it predated recovery and must not re-cool this model.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when this model's quota was reset or restored. Late quota/rate-limit
+	// failures stamped at or below it must not re-cool this model.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when this model's non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
+	// QuotaResetFenceAt retains the latest model-level quota reset timestamp
+	// even after a subsequent post-reset result clears QuotaResetAt, so late
+	// feedback started before that reset remains fenced across serialization.
+	QuotaResetFenceAt               time.Time `json:"quota_reset_fence_at,omitzero"`
 	forceCooldownUntil              time.Time `json:"-"`
 	quotaForceCooldownUntil         time.Time `json:"-"`
 	nonQuotaCooldownUntil           time.Time `json:"-"`
 	nonCapacityCooldownUntil        time.Time `json:"-"`
 	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
 	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
+	transientNotFoundUntil          time.Time `json:"-"`
+	nonTransientNotFoundUntil       time.Time `json:"-"`
+	nonTransientNotFoundError       *Error    `json:"-"`
 	forceCooldownSeeded             bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
@@ -546,6 +600,9 @@ func (a *Auth) Clone() *Auth {
 	if a.nonAuthCredentialLastError != nil {
 		copyAuth.nonAuthCredentialLastError = a.nonAuthCredentialLastError.Clone()
 	}
+	if a.nonTransientNotFoundError != nil {
+		copyAuth.nonTransientNotFoundError = a.nonTransientNotFoundError.Clone()
+	}
 	if a.Attributes != nil {
 		copyAuth.Attributes = make(map[string]string, len(a.Attributes))
 		for key, value := range a.Attributes {
@@ -565,7 +622,84 @@ func (a *Auth) Clone() *Auth {
 		}
 	}
 	copyAuth.Runtime = a.Runtime
-	return &copyAuth
+	cloned := &copyAuth
+	if a.RegistrationEpoch == 0 {
+		recordUnregisteredAuthClone(a, cloned)
+	}
+	return cloned
+}
+
+type unregisteredCloneNode struct {
+	id        uint64
+	ancestors []uint64
+}
+
+var (
+	unregisteredAuthCloneSeq atomic.Uint64
+	unregisteredAuthClones   sync.Map
+)
+
+func ensureUnregisteredCloneNode(a *Auth) unregisteredCloneNode {
+	key := weak.Make(a)
+	if existing, ok := unregisteredAuthClones.Load(key); ok {
+		if node, okNode := existing.(unregisteredCloneNode); okNode {
+			return node
+		}
+	}
+	candidate := unregisteredCloneNode{id: unregisteredAuthCloneSeq.Add(1)}
+	actual, loaded := unregisteredAuthClones.LoadOrStore(key, candidate)
+	if !loaded {
+		runtime.AddCleanup(a, func(k weak.Pointer[Auth]) {
+			unregisteredAuthClones.Delete(k)
+		}, key)
+	}
+	node, _ := actual.(unregisteredCloneNode)
+	return node
+}
+
+func recordUnregisteredAuthClone(src, dst *Auth) {
+	if src == nil || dst == nil {
+		return
+	}
+	parentNode := ensureUnregisteredCloneNode(src)
+	ancestors := make([]uint64, len(parentNode.ancestors)+1)
+	copy(ancestors, parentNode.ancestors)
+	ancestors[len(parentNode.ancestors)] = parentNode.id
+
+	dstKey := weak.Make(dst)
+	unregisteredAuthClones.Store(dstKey, unregisteredCloneNode{
+		id:        unregisteredAuthCloneSeq.Add(1),
+		ancestors: ancestors,
+	})
+	runtime.AddCleanup(dst, func(k weak.Pointer[Auth]) {
+		unregisteredAuthClones.Delete(k)
+	}, dstKey)
+}
+
+func isUnregisteredCloneOf(candidate, ancestor *Auth) bool {
+	if candidate == nil || ancestor == nil {
+		return false
+	}
+	if candidate == ancestor {
+		return true
+	}
+	ancVal, okAnc := unregisteredAuthClones.Load(weak.Make(ancestor))
+	if !okAnc {
+		return false
+	}
+	ancNode, okAncNode := ancVal.(unregisteredCloneNode)
+	if !okAncNode || ancNode.id == 0 {
+		return false
+	}
+	candVal, okCand := unregisteredAuthClones.Load(weak.Make(candidate))
+	if !okCand {
+		return false
+	}
+	candNode, okCandNode := candVal.(unregisteredCloneNode)
+	if !okCandNode {
+		return false
+	}
+	return slices.Contains(candNode.ancestors, ancNode.id)
 }
 
 // ProxyConnectionPoolOverride holds the per-api-key connection-pool settings.
@@ -819,6 +953,9 @@ func (m *ModelState) Clone() *ModelState {
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
 	}
+	if m.nonTransientNotFoundError != nil {
+		copyState.nonTransientNotFoundError = m.nonTransientNotFoundError.Clone()
+	}
 	if m.credentialQuotaShadow != nil {
 		copyState.credentialQuotaShadow = m.credentialQuotaShadow.cloneShallow()
 	}
@@ -836,6 +973,9 @@ func (m *ModelState) cloneShallow() *ModelState {
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
+	}
+	if m.nonTransientNotFoundError != nil {
+		copyState.nonTransientNotFoundError = m.nonTransientNotFoundError.Clone()
 	}
 	return &copyState
 }
@@ -988,7 +1128,9 @@ func (a *Auth) AccountInfo() (string, string) {
 	if a == nil {
 		return "", ""
 	}
-	switch a.AuthKind() {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	switch a.authKindLocked() {
 	case AuthKindOAuth:
 		if a.Metadata != nil {
 			if v, ok := a.Metadata["email"].(string); ok {
@@ -1008,7 +1150,7 @@ func (a *Auth) AccountInfo() (string, string) {
 		}
 		return "oauth", ""
 	case AuthKindAPIKey:
-		if apiKey := authAttribute(a, AttributeAPIKey); apiKey != "" {
+		if apiKey := authAttributeLocked(a, AttributeAPIKey); apiKey != "" {
 			return "api_key", apiKey
 		}
 		return "api_key", ""
@@ -1019,6 +1161,12 @@ func (a *Auth) AccountInfo() (string, string) {
 
 // IsCodexUseSIWC reports whether a Codex auth record is configured to use its nested "siwc" section.
 func IsCodexUseSIWC(a *Auth) bool {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return isCodexUseSIWCLocked(a)
+}
+
+func isCodexUseSIWCLocked(a *Auth) bool {
 	if a == nil {
 		return false
 	}
@@ -1046,20 +1194,38 @@ func IsCodexUseSIWC(a *Auth) bool {
 	return false
 }
 
-// IsCodexClientUserAgent reports whether userAgent identifies a Codex client.
-func IsCodexClientUserAgent(userAgent string) bool {
+// IsCodexClientUserAgent reports whether userAgent identifies a Codex client,
+// matching both the built-in Codex client User-Agents and any configured extra User-Agents.
+func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	ua := strings.ToLower(strings.TrimSpace(userAgent))
 	if ua == "" {
 		return false
 	}
-	return strings.Contains(ua, "codex-desktop") ||
+	if strings.Contains(ua, "codex-desktop") ||
 		strings.Contains(ua, "codex desktop") ||
 		strings.Contains(ua, "codex-rs") ||
 		strings.Contains(ua, "codex_cli_rs") ||
 		strings.Contains(ua, "codex-tui") ||
 		strings.Contains(ua, "codex_exec") ||
 		strings.Contains(ua, "codex-acp") ||
-		strings.Contains(ua, "codex_acp")
+		strings.Contains(ua, "codex_acp") ||
+		hasCodexUserAgentProductPrefix(ua, "codex_vscode") {
+		return true
+	}
+	return internalconfig.MatchCodexExtraUserAgent(userAgent, extraUserAgents)
+}
+
+// hasCodexUserAgentProductPrefix reports whether lowerTrimmedUA matches product
+// at a product-token boundary (exact match or followed by '/', ' ', or '\t').
+func hasCodexUserAgentProductPrefix(lowerTrimmedUA, product string) bool {
+	if lowerTrimmedUA == product {
+		return true
+	}
+	if !strings.HasPrefix(lowerTrimmedUA, product) {
+		return false
+	}
+	next := lowerTrimmedUA[len(product)]
+	return next == '/' || next == ' ' || next == '\t'
 }
 
 func headerValueFromHTTPHeader(headers http.Header, name string) string {
@@ -1083,6 +1249,54 @@ func headerValueFromHTTPHeader(headers http.Header, name string) string {
 }
 
 type codexClientRequestContextKey struct{}
+type codexExtraUserAgentsContextKey struct{}
+
+type codexExtraUserAgentsSnapshot struct {
+	values []string
+}
+
+// WithCodexExtraUserAgents stores configured extra Codex client User-Agent identifiers in ctx.
+// Even an empty list is stored as an explicit snapshot so later asynchronous stages do not
+// re-read a hot-reloaded configuration for an in-flight request.
+func WithCodexExtraUserAgents(ctx context.Context, extraUserAgents []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := internalconfig.NormalizeCodexExtraUserAgents(extraUserAgents)
+	return context.WithValue(ctx, codexExtraUserAgentsContextKey{}, codexExtraUserAgentsSnapshot{
+		values: slices.Clone(normalized),
+	})
+}
+
+// WithCodexExtraUserAgentsIfUnset stores configured extra Codex client User-Agent identifiers
+// in ctx only when ctx does not already carry an explicit snapshot (including an empty snapshot).
+func WithCodexExtraUserAgentsIfUnset(ctx context.Context, extraUserAgents []string) context.Context {
+	if _, hasSnapshot := codexExtraUserAgentsSnapshotFromContext(ctx); hasSnapshot {
+		return ctx
+	}
+	return WithCodexExtraUserAgents(ctx, extraUserAgents)
+}
+
+func codexExtraUserAgentsSnapshotFromContext(ctx context.Context) ([]string, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	snapshot, ok := ctx.Value(codexExtraUserAgentsContextKey{}).(codexExtraUserAgentsSnapshot)
+	if !ok {
+		return nil, false
+	}
+	return snapshot.values, true
+}
+
+// CodexExtraUserAgentsFromContext returns a copy of any configured extra Codex client
+// User-Agent identifiers attached to ctx.
+func CodexExtraUserAgentsFromContext(ctx context.Context) []string {
+	extra, ok := codexExtraUserAgentsSnapshotFromContext(ctx)
+	if !ok || len(extra) == 0 {
+		return nil
+	}
+	return slices.Clone(extra)
+}
 
 // WithCodexClientRequest stores the resolved Codex client detection flag in ctx
 // so asynchronous post-request paths do not read a reused gin.Context.
@@ -1095,18 +1309,32 @@ func WithCodexClientRequest(ctx context.Context, isCodexClient bool) context.Con
 
 // IsCodexClientRequest reports whether the request originates from a Codex client.
 func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) bool {
+	extra, _ := codexExtraUserAgentsSnapshotFromContext(ctx)
+	return isCodexClientRequestWithExtra(ctx, extra, false, clientHeaders...)
+}
+
+func isCodexClientRequestWithExtra(ctx context.Context, extra []string, checkGinBeforeSnapshot bool, clientHeaders ...http.Header) bool {
 	for _, headers := range clientHeaders {
-		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent")) {
+		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent"), extra...) {
 			return true
 		}
 	}
 	if ctx != nil {
+		if checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
+			}
+		}
 		if isCodex, ok := ctx.Value(codexClientRequestContextKey{}).(bool); ok {
 			return isCodex
 		}
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent")) {
-				return true
+		if !checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
 			}
 		}
 	}
@@ -1280,6 +1508,22 @@ func (a *Auth) SIWCExpirationTime() (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func codexOuterLastRefresh(a *Auth) time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	metaLast, hasMetaLast := authLastRefreshTimestamp(a)
+	if a.Metadata != nil {
+		if siwcMap, ok := a.Metadata["siwc"].(map[string]any); ok && len(siwcMap) > 0 {
+			if hasMetaLast {
+				return metaLast
+			}
+			return time.Time{}
+		}
+	}
+	return a.EffectiveLastRefreshedAt()
+}
+
 // CodexOuterNeedsRefresh evaluates the outer credential refresh due time and whether it needs refresh at now.
 func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil {
@@ -1308,18 +1552,13 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 		return now, true, true
 	}
 
-	var lastRefresh time.Time
-	if ts, ok := authLastRefreshTimestamp(a); ok && !ts.IsZero() {
-		lastRefresh = ts
-	} else {
-		lastRefresh = a.LastRefreshedAt
-	}
+	lastRefresh := codexOuterLastRefresh(a)
 	expiry, hasExpiry := a.OuterExpirationTime()
 
 	if pref := authPreferredInterval(a); pref > 0 {
 		candidates := make([]time.Time, 0, 2)
 		if hasExpiry && !expiry.IsZero() {
-			candidates = append(candidates, expiry.Add(-pref))
+			candidates = append(candidates, expiryRefreshDue(lastRefresh, expiry, pref))
 		}
 		if lastRefresh.IsZero() {
 			return now, true, true
@@ -1359,7 +1598,7 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 		return time.Time{}, false, false
 	}
 	if hasExpiry && !expiry.IsZero() {
-		due := expiry.Add(-*lead)
+		due := expiryRefreshDue(lastRefresh, expiry, *lead)
 		if !due.After(now) {
 			return now, true, true
 		}
@@ -1417,9 +1656,10 @@ func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt ti
 		if !hasExpiry {
 			expiry, hasExpiry = a.SIWCExpirationTime()
 		}
+		lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh")
 		if hasExpiry && !expiry.IsZero() {
-			due = expiry.Add(-CodexSIWCRefreshLead)
-		} else if lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh"); okLast && !lastRefresh.IsZero() {
+			due = expiryRefreshDue(lastRefresh, expiry, CodexSIWCRefreshLead)
+		} else if okLast && !lastRefresh.IsZero() {
 			due = lastRefresh.Add(CodexSIWCRefreshLead)
 		}
 	}
@@ -1756,54 +1996,77 @@ func ProviderRefreshLead(provider string, runtime any) *time.Duration {
 	return nil
 }
 
-func parseTimeValue(v any) (time.Time, bool) {
-	switch value := v.(type) {
-	case string:
-		s := strings.TrimSpace(value)
-		if s == "" {
-			return time.Time{}, false
-		}
-		layouts := []string{
-			time.RFC3339,
-			time.RFC3339Nano,
-			"2006-01-02 15:04:05",
-			"2006-01-02 15:04",
-			"2006-01-02T15:04:05Z07:00",
-		}
-		for _, layout := range layouts {
-			if ts, err := time.Parse(layout, s); err == nil {
-				return ts, true
+var lastRefreshMetadataKeys = baseauth.LastRefreshMetadataKeys
+
+func isValidRefreshTimestamp(ts time.Time) bool {
+	return baseauth.IsValidRefreshTimestamp(ts)
+}
+
+func normalizeValidRefreshTimestamp(ts time.Time) (time.Time, bool) {
+	if !isValidRefreshTimestamp(ts) {
+		return time.Time{}, false
+	}
+	return ts.UTC(), true
+}
+
+// LastRefreshTimestampFromMetadata extracts a valid, JSON-serializable, non-zero
+// last-refresh timestamp in UTC from credential metadata using the canonical
+// refresh timestamp keys, skipping invalid or out-of-range values before trying
+// fallback aliases.
+func LastRefreshTimestampFromMetadata(meta map[string]any) (time.Time, bool) {
+	return baseauth.LastRefreshTimestampFromMetadata(meta)
+}
+
+// EffectiveLastRefreshedAt returns the latest valid non-zero refresh timestamp
+// known for this credential across its runtime LastRefreshedAt field and
+// persisted metadata/attributes.
+func (a *Auth) EffectiveLastRefreshedAt() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	var last time.Time
+	if isValidRefreshTimestamp(a.LastRefreshedAt) {
+		last = a.LastRefreshedAt.UTC()
+	}
+	if metaLast, ok := authLastRefreshTimestamp(a); ok && (last.IsZero() || metaLast.After(last)) {
+		last = metaLast
+	}
+	return last
+}
+
+// ReconcileLastRefreshedAt computes the resulting LastRefreshedAt when updating
+// an existing credential with a replacement snapshot or mutation. When
+// credentials did not change, the latest valid refresh timestamp across both
+// existing and incoming credentials is preserved. When credentials changed,
+// the prior grant's runtime LastRefreshedAt is never inherited.
+func ReconcileLastRefreshedAt(existing, incoming *Auth, credChanged bool) time.Time {
+	if incoming == nil {
+		return time.Time{}
+	}
+	if existing == nil || !credChanged {
+		effectiveIncoming := incoming.EffectiveLastRefreshedAt()
+		if existing != nil {
+			if effectiveExisting := existing.EffectiveLastRefreshedAt(); effectiveExisting.After(effectiveIncoming) {
+				return effectiveExisting
 			}
 		}
-		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return normaliseUnix(unix), true
-		}
-	case float64:
-		return normaliseUnix(int64(value)), true
-	case int:
-		return normaliseUnix(int64(value)), true
-	case int32:
-		return normaliseUnix(int64(value)), true
-	case int64:
-		return normaliseUnix(value), true
-	case json.Number:
-		if i, err := value.Int64(); err == nil {
-			return normaliseUnix(i), true
-		}
-		if f, err := value.Float64(); err == nil {
-			return normaliseUnix(int64(f)), true
-		}
+		return effectiveIncoming
 	}
-	return time.Time{}, false
+	// Credentials changed: do not inherit the prior grant's runtime LastRefreshedAt
+	// (including when Manager.Modify cloned existing before mutating fields).
+	if !incoming.LastRefreshedAt.IsZero() && incoming.LastRefreshedAt.Equal(existing.LastRefreshedAt) {
+		if metaLast, ok := authLastRefreshTimestamp(incoming); ok {
+			return metaLast
+		}
+		return time.Time{}
+	}
+	return incoming.EffectiveLastRefreshedAt()
+}
+
+func parseTimeValue(v any) (time.Time, bool) {
+	return baseauth.ParseTimeValue(v)
 }
 
 func normaliseUnix(raw int64) time.Time {
-	if raw <= 0 {
-		return time.Time{}
-	}
-	// Heuristic: treat values with millisecond precision (>1e12) accordingly.
-	if raw > 1_000_000_000_000 {
-		return time.UnixMilli(raw)
-	}
-	return time.Unix(raw, 0)
+	return baseauth.NormaliseUnixTimestamp(raw)
 }
