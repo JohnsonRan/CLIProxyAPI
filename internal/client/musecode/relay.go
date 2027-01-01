@@ -182,9 +182,7 @@ func (h *Handler) Handle(c *gin.Context) {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)
-			for _, value := range auth.SafeResponseHeaders(errSelect).Values("Retry-After") {
-				c.Writer.Header().Add("Retry-After", value)
-			}
+			handlers.WriteSafeRetryHeaders(c, errSelect)
 			c.JSON(status, gin.H{"error": errSelect.Error()})
 			return
 		}

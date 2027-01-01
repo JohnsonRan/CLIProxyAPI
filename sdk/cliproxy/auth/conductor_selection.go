@@ -1116,6 +1116,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 
 	availableByPriority := make(map[int][]*Auth)
 	cooldownCount := 0
+	quotaExhaustedCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
 	var blockingReasons CredentialBlockingSummary
@@ -1129,6 +1130,9 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 		}
 		if reason == blockReasonCooldown {
 			cooldownCount++
+			if hasQuotaExhaustionEvidence(candidate, checkModel, now) {
+				quotaExhaustedCount++
+			}
 		}
 		if reason != blockReasonDisabled {
 			blockingReasons.RecordCandidate(ctx, candidate, checkModel, now, clientHeaders...)
@@ -1158,7 +1162,10 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(candidate *Auth) string {
 				return m.selectionModelForAuth(candidate, routeModel)
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+			// A pool is a final usage limit only when every candidate carries
+			// explicit quota-exhaustion evidence; mixed pools stay retryable.
+			quotaExhausted := quotaExhaustedCount == len(auths)
+			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, lastCandidateErr, quotaExhausted, claudeCooldown, claudeSignals)
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
@@ -1274,14 +1281,9 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 	if !errors.As(err, &cooldownErr) || cooldownErr == nil || cooldownErr.model != "" {
 		return err
 	}
-	return newModelCooldownErrorForCandidates(
-		requestedModel,
-		cooldownErr.provider,
-		cooldownErr.resetIn,
-		cooldownErr.cause,
-		cooldownErr.claudeCooldown,
-		cooldownErr.claudeSignals,
-	)
+	restored := *cooldownErr
+	restored.model = requestedModel
+	return &restored
 }
 
 func latestUnauthorizedCandidateError(auths []*Auth) error {
@@ -3664,6 +3666,7 @@ type poolAvailabilitySnapshot struct {
 	hasUnblocked      bool
 	hasOtherUnblocked bool
 	hasQuotaCooldown  bool
+	allQuotaExhausted bool
 	totalCandidates   int
 	otherCandidates   int
 }
@@ -3698,7 +3701,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	trimmedModel := strings.TrimSpace(model)
 	hasExcluded := len(excluded) > 0
 
-	var snap poolAvailabilitySnapshot
+	snap := poolAvailabilitySnapshot{allQuotaExhausted: true}
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
@@ -3743,6 +3746,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
 		if !blocked {
 			snap.hasUnblocked = true
+			snap.allQuotaExhausted = false
 			if !hasExcluded {
 				return snap
 			}
@@ -3754,6 +3758,9 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		if reason == blockReasonCooldown {
 			snap.hasQuotaCooldown = true
+		}
+		if snap.allQuotaExhausted && !hasQuotaExhaustionEvidence(candidate, checkModel, now) {
+			snap.allQuotaExhausted = false
 		}
 		// Count every timed auto-recovery toward the pool's earliest reset,
 		// including transient non-cooldown blocks (e.g. a short capacity 429
@@ -3773,15 +3780,16 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 //   - earliest: the earliest active timed cooldown recovery instant
 //   - hasUnblocked: true when at least one eligible candidate is still available
 //   - ok: true when no candidate is available and at least one is in a timed cooldown
-func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) (earliest time.Time, hasUnblocked bool, ok bool) {
+//   - quotaExhausted: true when ok and every candidate's block is backed by explicit quota-exhaustion evidence
+func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) (earliest time.Time, hasUnblocked bool, ok bool, quotaExhausted bool) {
 	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, nil, false)
 	if snap.hasUnblocked {
-		return time.Time{}, true, false
+		return time.Time{}, true, false, false
 	}
 	if snap.totalCandidates > 0 && snap.hasQuotaCooldown && !snap.earliest.IsZero() {
-		return snap.earliest, false, true
+		return snap.earliest, false, true, snap.allQuotaExhausted
 	}
-	return time.Time{}, false, false
+	return time.Time{}, false, false, false
 }
 
 func observeSelectionCooldownDeadline(dst *time.Time, err error, now time.Time) {
@@ -3824,7 +3832,7 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 		if errors.As(lastErr, &existing) && existing != nil {
 			return lastErr
 		}
-		deadline, hasUnblocked, ok := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)
+		deadline, hasUnblocked, ok, quotaExhausted := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)
 		if hasUnblocked {
 			return lastErr
 		}
@@ -3835,7 +3843,7 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 		if !ok {
 			return lastErr
 		}
-		return &poolCooldownTerminalError{cause: lastErr, deadline: deadline}
+		return &poolCooldownTerminalError{cause: lastErr, deadline: deadline, quotaExhausted: quotaExhausted}
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		if isAuthUnavailableError(lastErr) {
 			return lastErr
@@ -3966,7 +3974,7 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 		if err == existingPool {
 			cause = existingPool.cause
 		}
-		return &poolCooldownTerminalError{cause: cause, deadline: deadline}
+		return &poolCooldownTerminalError{cause: cause, deadline: deadline, quotaExhausted: existingPool.quotaExhausted && snap.allQuotaExhausted}
 	}
 	if hasExistingMC {
 		if remaining := deadline.Sub(now); remaining >= 0 && remaining < existingMC.resetIn && err == existingMC {
@@ -3975,13 +3983,14 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 				existingMC.provider,
 				remaining,
 				existingMC.cause,
+				existingMC.quotaExhausted && snap.allQuotaExhausted,
 				existingMC.claudeCooldown,
 				existingMC.claudeSignals,
 			)
 		}
 		return err
 	}
-	return &poolCooldownTerminalError{cause: err, deadline: deadline}
+	return &poolCooldownTerminalError{cause: err, deadline: deadline, quotaExhausted: snap.allQuotaExhausted}
 }
 
 // AnnotateMidStreamOverloadRetryAfter reconciles a mid-stream 502/503 Retry-After
