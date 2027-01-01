@@ -347,12 +347,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
 		staticModels = nil
 	}
-	models = publication.ApplyExcludedModels(models, excluded)
+	allowed := authAllowedModels(a)
+	models = publication.ApplyAllowedModels(publication.ApplyExcludedModels(models, excluded), allowed)
 	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
 	if errCtx := ctx.Err(); errCtx != nil {
 		return true, errCtx
 	}
-	models = appendDistinctModels(models, publication.ApplyExcludedModels(staticModels, excluded))
+	models = appendDistinctModels(models, publication.ApplyAllowedModels(publication.ApplyExcludedModels(staticModels, excluded), allowed))
 	if len(models) > 0 {
 		models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
 		published = s.registerResolvedModelsForAuthFenced(a, fence, key, publication.ApplyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
@@ -593,6 +594,28 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 		}
 	}
 	return out
+}
+
+func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
+	return publication.ApplyExcludedModels(models, excluded)
+}
+
+// applyAllowedModels keeps only the models matching at least one allowed rule.
+// An empty rule list leaves the models unrestricted.
+func applyAllowedModels(models []*ModelInfo, allowed []string) []*ModelInfo {
+	return publication.ApplyAllowedModels(models, allowed)
+}
+
+// authAllowedModels returns the credential's own allowed-model rules, or nil
+// when the credential is unrestricted.
+func authAllowedModels(a *coreauth.Auth) []string {
+	if a == nil || a.Attributes == nil {
+		return nil
+	}
+	if val := strings.TrimSpace(a.Attributes["allowed_models"]); val != "" {
+		return strings.Split(val, ",")
+	}
+	return nil
 }
 
 type modelEntry interface {

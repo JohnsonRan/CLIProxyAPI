@@ -21,6 +21,7 @@ type CredentialFieldPatch struct {
 	fields   map[string]any
 	roots    map[string]struct{}
 	excluded []string
+	allowed  []string
 }
 
 // HasRoot reports whether this patch explicitly modifies the given top-level field.
@@ -105,7 +106,7 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 				}
 			}
 			switch root {
-			case "weight", "request_retry", "excluded_models", "model_aliases", coreauth.AttributeAuthKind:
+			case "weight", "request_retry", "excluded_models", "allowed_models", "model_aliases", coreauth.AttributeAuthKind:
 				return nil, fmt.Errorf("%s does not support nested fields", root)
 			}
 		}
@@ -138,18 +139,22 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 					value = int(n)
 				}
 			}
-		case "excluded_models":
+		case "excluded_models", "allowed_models":
 			if value != nil {
 				models, ok := value.([]any)
 				if !ok {
-					return nil, fmt.Errorf("excluded_models must be a string array or null")
+					return nil, fmt.Errorf("%s must be a string array or null", path)
 				}
 				for _, m := range models {
 					model, valid := m.(string)
 					if !valid {
-						return nil, fmt.Errorf("excluded_models must be a string array or null")
+						return nil, fmt.Errorf("%s must be a string array or null", path)
 					}
-					patch.excluded = append(patch.excluded, model)
+					if path == "allowed_models" {
+						patch.allowed = append(patch.allowed, model)
+					} else {
+						patch.excluded = append(patch.excluded, model)
+					}
 				}
 			}
 		case "model_aliases":
@@ -275,6 +280,8 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 			delete(a.Attributes, "excluded_models")
 			delete(a.Attributes, "excluded_models_hash")
 			ApplyAuthExcludedModelsMeta(a, p.excluded, "")
+		case "allowed_models":
+			ApplyAuthAllowedModelsMeta(a, p.allowed)
 		}
 	}
 	_, authKindTouched := p.roots[coreauth.AttributeAuthKind]

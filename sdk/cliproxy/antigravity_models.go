@@ -2916,6 +2916,7 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 		aliases = oauthModelAliasesForAuth(cfg, channel, auth.Attributes)
 	}
 	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
+	allowed := authAllowedModels(auth)
 	models, candidates := publication.BuildAntigravityCatalog(staticModels, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:                hints.ModelIDs,
 		CatalogModels:           hints.catalogModels,
@@ -2929,12 +2930,13 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	}, publication.AntigravityOptions{
 		Business:       mode == helps.AntigravityAuthModeBusinessAgentPlatformPaygo || mode == helps.AntigravityAuthModeBusinessLicensedEnterprise,
 		Excluded:       excluded,
+		Allowed:        allowed,
 		Aliases:        aliases,
 		GroupWebSearch: hints.thinkingGroupWebSearch,
 	})
 	candidates = appendDistinctModels(candidates, s.pluginModelsForProvider("antigravity"))
 	candidates = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), candidates)
-	models = s.appendPluginModels("antigravity", models, excluded)
+	models = s.appendFilteredPluginModels("antigravity", models, excluded, allowed)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
 	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix), candidates
 }

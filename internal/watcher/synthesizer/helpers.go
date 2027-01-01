@@ -55,6 +55,11 @@ func ApplyAuthExcludedModelsMeta(auth *coreauth.Auth, perKey []string, authKind 
 	sdkauth.ApplyAuthExcludedModelsMeta(auth, perKey, authKind)
 }
 
+// ApplyAuthAllowedModelsMeta stores only the credential's own allow-list.
+func ApplyAuthAllowedModelsMeta(auth *coreauth.Auth, perKey []string) {
+	sdkauth.ApplyAuthAllowedModelsMeta(auth, perKey)
+}
+
 // addRequestRetryToMetadata copies a per-credential request-retry override into metadata.
 // Nil or negative values are treated as unset and are not written.
 func addRequestRetryToMetadata(requestRetry *int, metadata map[string]any) {

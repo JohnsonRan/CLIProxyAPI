@@ -46,6 +46,26 @@ func ApplyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 	return filtered
 }
 
+// ApplyAllowedModels keeps only the routes whose public ID matches at least one
+// allowed pattern. An empty pattern list leaves the models unrestricted.
+func ApplyAllowedModels(models []*ModelInfo, allowed []string) []*ModelInfo {
+	if len(models) == 0 || len(allowed) == 0 {
+		return models
+	}
+	patterns := config.NormalizeExcludedModels(allowed)
+	if len(patterns) == 0 {
+		return models
+	}
+	filtered := make([]*ModelInfo, 0, len(models))
+	for _, m := range models {
+		// An exclusion also blocks derived routes; an allowance only admits the matched route.
+		if m != nil && MatchesExcludedModel(patterns, m.ID, "") {
+			filtered = append(filtered, m)
+		}
+	}
+	return filtered
+}
+
 // ApplyModelPrefixes publishes credential-prefixed copies without shadowing explicit routes.
 func ApplyModelPrefixes(models []*ModelInfo, prefix string, forceModelPrefix bool) []*ModelInfo {
 	trimmedPrefix := strings.TrimSpace(prefix)

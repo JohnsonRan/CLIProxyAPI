@@ -18,6 +18,7 @@ import (
 type AntigravityOptions struct {
 	Business       bool
 	Excluded       []string
+	Allowed        []string
 	Aliases        []config.OAuthModelAlias
 	GroupWebSearch map[string]bool
 }
@@ -66,6 +67,9 @@ func BuildAntigravityCatalog(static []*ModelInfo, hints sdkauth.AntigravityModel
 	}
 	candidates = build(cloneAntigravityModelInfos(base), nil, nil)
 	models = build(base, opts.Excluded, explicitOAuthAliasTargets(opts.Aliases))
+	// Filter after bare family synthesis: a bare ID resolves to any variant at
+	// runtime, so it is published only when the allow-list names the bare ID.
+	models = ApplyAllowedModels(models, opts.Allowed)
 	return ApplyOAuthAliases(opts.Aliases, models), candidates
 }
 
