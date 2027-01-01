@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -116,7 +117,7 @@ func (s *Service) compatModelsWithDiscovery(ctx context.Context, cfg *config.Con
 			effective = &merged
 		}
 	}
-	return applyExcludedModels(buildOpenAICompatibilityConfigModels(effective), compat.ExcludedModels)
+	return publication.ApplyExcludedModels(buildOpenAICompatibilityConfigModels(effective), compat.ExcludedModels)
 }
 
 // mergeDiscoveredCompatModels appends discovered model IDs that are not already
