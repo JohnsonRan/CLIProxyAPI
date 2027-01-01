@@ -111,7 +111,7 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 ## Management API
 
-see [MANAGEMENT_API.md](https://help.router-for.me/management/api)
+See the [v8 Management API reference](docs/management-api-v8.md).
 
 ## Usage Statistics
 

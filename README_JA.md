@@ -111,7 +111,7 @@ CLIProxyAPIガイド：[https://help.router-for.me/](https://help.router-for.me/
 
 ## 管理API
 
-[MANAGEMENT_API.md](https://help.router-for.me/management/api)を参照
+[v8 管理 API リファレンス](docs/management-api-v8.md)をご覧ください。
 
 ## 使用量統計
 
