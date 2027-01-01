@@ -67,6 +67,9 @@ type Handler struct {
 	siwcCommitMu                   sync.Mutex
 	v8AuthUploadMu                 sync.Mutex
 	pluginLoginSaveMu              sync.Mutex
+	clientUsage                    clientUsageCache
+	clientUsageID                  string
+	clientUsageIDOnce              sync.Once
 }
 
 // PluginModelRefreshFunc refreshes model registrations for one plugin without
